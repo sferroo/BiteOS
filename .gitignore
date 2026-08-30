@@ -1,0 +1,16 @@
+# Freestanding kernel build products
+*.o
+*.d
+*.bin
+*.iso
+*.elf
+*.map
+
+# Staging area recreated by `make iso`
+/iso/
+
+# Serial, bootloader and emulator diagnostics
+*.log
+
+# Debugger runtime files
+.gdb_history

@@ -1,18 +1,36 @@
 bits 64
-global gdt_flush
-gdt_flush:
-    lgdt [rdi]              ; rdi = puntatore alla struttura {limit, base} (System V ABI: 1° arg)
 
-    mov ax, 0x10             ; selettore dati kernel
+global gdt_flush
+
+gdt_flush:
+
+    ; RDI = pointer to GDT descriptor
+
+    lgdt [rdi]
+
+    ; Reload kernel data segments
+
+    mov ax, 0x10
+
     mov ds, ax
     mov es, ax
     mov fs, ax
     mov gs, ax
     mov ss, ax
 
-    push qword 0x08           ; nuovo selettore codice kernel
+    ; Reload CS
+
+    push qword 0x08
+
     lea rax, [rel .reload_cs]
+
     push rax
-    o64 retf                 ; far return: forza il reload di CS con il nuovo selettore
+
+    retfq
+
 .reload_cs:
+
     ret
+
+
+section .note.GNU-stack noalloc noexec nowrite progbits

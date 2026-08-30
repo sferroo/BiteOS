@@ -1,16 +1,14 @@
 #ifndef ISR_H
 #define ISR_H
 
-#include <stdint.h>
+#include "context.h"
+#include "scheduler.h"
 
-typedef struct __attribute__((packed)) {
-    uint64_t r15, r14, r13, r12, r11, r10, r9, r8;
-    uint64_t rbp, rdi, rsi, rdx, rcx, rbx, rax;
-    uint64_t int_no, err_code;
-    uint64_t rip, cs, rflags;
-} registers_t;
+typedef cpu_context_t interrupt_frame_t;
 
-void isr_handler(registers_t* regs);
-void irq_handler(registers_t* regs);
+int interrupt_from_user(const interrupt_frame_t *frame);
+void isr_handler(interrupt_frame_t *frame);
+/* Returns a replacement IRQ frame in RAX, or zero. */
+interrupt_frame_t *irq_handler(interrupt_frame_t *frame);
 
 #endif

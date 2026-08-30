@@ -44,7 +44,7 @@ ISR_ERRCODE   17
 ISR_NOERRCODE 18
 ISR_NOERRCODE 19
 ISR_NOERRCODE 20
-ISR_NOERRCODE 21
+ISR_ERRCODE   21
 ISR_NOERRCODE 22
 ISR_NOERRCODE 23
 ISR_NOERRCODE 24
@@ -75,6 +75,7 @@ IRQ 15, 47
 
 extern isr_handler
 extern irq_handler
+extern context_switch_from_irq
 
 %macro PUSHALL 0
     push rax
@@ -114,16 +115,31 @@ extern irq_handler
 
 isr_common_stub:
     PUSHALL
-    mov rdi, rsp          ; passa il puntatore ai registri salvati come argomento al C
+    cld
+    mov rdi, rsp          ; frame pre-allineamento, stabile per il dispatcher C
+    mov r12, rsp          ; r12 e' gia' preservato nel frame; il C ABI lo conserva
+    and rsp, -16          ; SysV AMD64: rsp deve essere allineato prima di call
     call isr_handler
+    mov rsp, r12
     POPALL
     add rsp, 16            ; rimuove int_no + err_code dallo stack
     iretq
 
 irq_common_stub:
     PUSHALL
+    cld
     mov rdi, rsp
+    mov r12, rsp
+    and rsp, -16
     call irq_handler
+    test rax, rax
+    jz .resume_current
+    mov rdi, rax
+    jmp context_switch_from_irq
+.resume_current:
+    mov rsp, r12
     POPALL
     add rsp, 16
     iretq
+
+section .note.GNU-stack noalloc noexec nowrite progbits
