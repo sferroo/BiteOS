@@ -3,7 +3,6 @@
 #include "pmm.h"
 #include "serial.h"
 
-
 /*
  * ============================================================
  * Constants
@@ -16,6 +15,26 @@
     0x000FFFFFFFFFF000ULL
 
 #define ADDRESS_SPACE_MAX 32ULL
+
+/*
+ * Minimal kernel low-half mapping.
+ *
+ * VGA text buffer:
+ *
+ *     virtual  0x000B8000
+ *     physical 0x000B8000
+ *
+ * USER is intentionally not enabled.
+ */
+
+#define ADDRESS_SPACE_VGA_ADDRESS \
+    0x00000000000B8000ULL
+
+#define ADDRESS_SPACE_VGA_PHYSICAL \
+    0x00000000000B8000ULL
+
+#define ADDRESS_SPACE_KERNEL_LOW_FLAGS \
+    (VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE)
 
 
 /*
@@ -92,7 +111,8 @@ static uint64_t get_current_cr3(void)
  *
  * Higher-half kernel mappings are shared.
  *
- * Lower-half mappings remain private.
+ * Lower-half mappings remain private except for the minimal
+ * kernel mapping explicitly installed below.
  *
  * ============================================================
  */
@@ -103,19 +123,15 @@ static int copy_kernel_mappings(
     if (destination == 0)
         return -1;
 
-
     uint64_t current_pml4_physical =
         get_current_cr3();
-
 
     uint64_t *current_pml4 =
         table_from_physical(
             current_pml4_physical);
 
-
     if (current_pml4 == 0)
         return -1;
-
 
     /*
      * Higher half:
@@ -131,6 +147,50 @@ static int copy_kernel_mappings(
             current_pml4[index];
     }
 
+    return 0;
+}
+
+
+/*
+ * ============================================================
+ * Minimal kernel low-half mappings
+ * ============================================================
+ *
+ * Every process address space receives the VGA text buffer.
+ *
+ * This is required so Ring 0 kernel code can continue to use
+ * VGA while a process address space is active.
+ *
+ * USER is deliberately NOT present.
+ *
+ * Therefore user-mode code cannot access 0xB8000.
+ *
+ * ============================================================
+ */
+
+static int map_kernel_low_mappings(
+    address_space_t *space)
+{
+    if (space == 0)
+        return -1;
+
+    if (space->pml4_physical == 0)
+        return -1;
+
+    if (vmm_map_page_in_space(
+            space->pml4_physical,
+            ADDRESS_SPACE_VGA_ADDRESS,
+            ADDRESS_SPACE_VGA_PHYSICAL,
+            ADDRESS_SPACE_KERNEL_LOW_FLAGS) != 0)
+    {
+        serial_write_string(
+            "AS: VGA kernel mapping FAILED\n");
+
+        return -1;
+    }
+
+    serial_write_string(
+        "AS: kernel low mappings ready\n");
 
     return 0;
 }
@@ -146,7 +206,6 @@ address_space_t *address_space_create(void)
 {
     uint64_t slot;
 
-
     /*
      * Find free descriptor.
      */
@@ -158,7 +217,6 @@ address_space_t *address_space_create(void)
         if (!space_used[slot])
             break;
     }
-
 
     if (slot >= ADDRESS_SPACE_MAX)
     {
@@ -176,7 +234,6 @@ address_space_t *address_space_create(void)
     uint64_t pml4_physical =
         pmm_alloc_page();
 
-
     if (pml4_physical == 0)
     {
         serial_write_string(
@@ -190,7 +247,6 @@ address_space_t *address_space_create(void)
         table_from_physical(
             pml4_physical);
 
-
     if (new_pml4 == 0)
     {
         pmm_free_page(
@@ -199,6 +255,10 @@ address_space_t *address_space_create(void)
         return 0;
     }
 
+
+    /*
+     * Start with a completely empty PML4.
+     */
 
     clear_table(
         new_pml4);
@@ -221,8 +281,32 @@ address_space_t *address_space_create(void)
     }
 
 
+    /*
+     * Register descriptor before installing the explicit
+     * low-half kernel mapping.
+     */
+
     spaces[slot].pml4_physical =
         pml4_physical;
+
+
+    /*
+     * Install minimal kernel low-half mappings.
+     */
+
+    if (map_kernel_low_mappings(
+            &spaces[slot]) != 0)
+    {
+        spaces[slot].pml4_physical = 0;
+
+        pmm_free_page(
+            pml4_physical);
+
+        serial_write_string(
+            "AS: kernel low mapping FAILED\n");
+
+        return 0;
+    }
 
 
     space_used[slot] = 1;
@@ -262,6 +346,23 @@ int address_space_destroy(
 
 
     /*
+     * Remove the automatically installed VGA mapping.
+     *
+     * The physical VGA page itself is NOT freed.
+     */
+
+    if (vmm_unmap_page_in_space(
+            space->pml4_physical,
+            ADDRESS_SPACE_VGA_ADDRESS) != 0)
+    {
+        serial_write_string(
+            "AS: VGA mapping cleanup FAILED\n");
+
+        return -1;
+    }
+
+
+    /*
      * User mappings and dynamically-created tables must have
      * already been unmapped.
      *
@@ -278,6 +379,10 @@ int address_space_destroy(
     }
 
 
+    /*
+     * Release descriptor.
+     */
+
     for (uint64_t i = 0;
          i < ADDRESS_SPACE_MAX;
          i++)
@@ -285,7 +390,6 @@ int address_space_destroy(
         if (&spaces[i] == space)
         {
             space_used[i] = 0;
-
             break;
         }
     }
@@ -305,10 +409,10 @@ int address_space_destroy(
  *
  * WARNING:
  *
- * The current kernel is still low-half.
+ * This function performs a real CR3 switch.
  *
- * Therefore this function exists but should NOT yet be used
- * as the normal process switch mechanism.
+ * It should only be used when the target address space contains
+ * all mappings required by the currently executing kernel.
  *
  * ============================================================
  */
@@ -324,6 +428,14 @@ int address_space_switch(
         return -1;
 
 
+    /*
+     * Avoid unnecessary CR3 writes.
+     */
+
+    if (space == current_space)
+        return 0;
+
+
     uint64_t cr3 =
         space->pml4_physical &
         ADDRESS_SPACE_PAGE_MASK;
@@ -337,7 +449,8 @@ int address_space_switch(
     );
 
 
-    current_space = space;
+    current_space =
+        space;
 
 
     return 0;
@@ -362,11 +475,9 @@ address_space_current(void)
  * Map
  * ============================================================
  *
- * IMPORTANT:
- *
- * We no longer switch CR3.
- *
  * The VMM directly operates on the target PML4.
+ *
+ * No CR3 switch is required.
  *
  * ============================================================
  */
@@ -421,31 +532,65 @@ int address_space_unmap(
 
 /*
  * ============================================================
+ * Shared kernel mappings
+ * ============================================================
+ *
+ * A complete higher-half PML4 subtree is shared.  Pages added
+ * later inside that subtree therefore stay visible in every
+ * process address space without creating low-half mappings.
+ *
+ * ============================================================
+ */
+
+int address_space_share_kernel_mapping(
+    uint64_t virtual_address
+)
+{
+    for (uint64_t i = 0;
+         i < ADDRESS_SPACE_MAX;
+         i++)
+    {
+        if (!space_used[i])
+            continue;
+
+        if (vmm_share_kernel_mapping(
+                spaces[i].pml4_physical,
+                virtual_address) != 0)
+        {
+            serial_write_string(
+                "AS: kernel mapping share FAILED\n"
+            );
+
+            return -1;
+        }
+    }
+
+    return 0;
+}
+
+
+/*
+ * ============================================================
  * A/B isolation self-test
  * ============================================================
  *
- * IMPORTANT:
- *
  * We deliberately DO NOT switch CR3 here.
  *
- * The current kernel is still low-half, so switching to A/B
- * would remove the kernel's low-half mappings.
+ * The current kernel address space remains active.
  *
- * Instead:
+ * A:
  *
- *     A:
- *         0x400000 -> frame A
+ *     0x400000 -> frame A
  *
- *     B:
- *         0x400000 -> frame B
+ * B:
  *
- * Then we verify:
+ *     0x400000 -> frame B
+ *
+ * Then verify:
  *
  *     A translation == frame A
  *     B translation == frame B
  *     frame A != frame B
- *
- * We also write different values through the Direct Map.
  *
  * ============================================================
  */
@@ -469,7 +614,6 @@ static int address_space_isolation_test(void)
     address_space_t *space_a =
         address_space_create();
 
-
     if (space_a == 0)
     {
         serial_write_string(
@@ -487,7 +631,6 @@ static int address_space_isolation_test(void)
 
     address_space_t *space_b =
         address_space_create();
-
 
     if (space_b == 0)
     {
@@ -510,10 +653,8 @@ static int address_space_isolation_test(void)
     uint64_t frame_a =
         pmm_alloc_page();
 
-
     uint64_t frame_b =
         pmm_alloc_page();
-
 
     if (frame_a == 0 ||
         frame_b == 0 ||
@@ -522,21 +663,17 @@ static int address_space_isolation_test(void)
         serial_write_string(
             "AS: physical frame allocation FAILED\n");
 
-
         if (frame_a)
             pmm_free_page(frame_a);
 
-
         if (frame_b)
             pmm_free_page(frame_b);
-
 
         address_space_destroy(
             space_a);
 
         address_space_destroy(
             space_b);
-
 
         return -1;
     }
@@ -552,11 +689,11 @@ static int address_space_isolation_test(void)
             space_a,
             test_virtual,
             frame_a,
+            VMM_PAGE_PRESENT |
             VMM_PAGE_WRITABLE) != 0)
     {
         serial_write_string(
             "AS: map A FAILED\n");
-
 
         pmm_free_page(frame_a);
         pmm_free_page(frame_b);
@@ -566,7 +703,6 @@ static int address_space_isolation_test(void)
 
         address_space_destroy(
             space_b);
-
 
         return -1;
     }
@@ -582,27 +718,24 @@ static int address_space_isolation_test(void)
             space_b,
             test_virtual,
             frame_b,
+            VMM_PAGE_PRESENT |
             VMM_PAGE_WRITABLE) != 0)
     {
         serial_write_string(
             "AS: map B FAILED\n");
 
-
         address_space_unmap(
             space_a,
             test_virtual);
 
-
         pmm_free_page(frame_a);
         pmm_free_page(frame_b);
-
 
         address_space_destroy(
             space_a);
 
         address_space_destroy(
             space_b);
-
 
         return -1;
     }
@@ -623,12 +756,10 @@ static int address_space_isolation_test(void)
             space_a->pml4_physical,
             test_virtual);
 
-
     if (translated_a != frame_a)
     {
         serial_write_string(
             "AS: translation A FAILED\n");
-
 
         goto failure;
     }
@@ -649,12 +780,10 @@ static int address_space_isolation_test(void)
             space_b->pml4_physical,
             test_virtual);
 
-
     if (translated_b != frame_b)
     {
         serial_write_string(
             "AS: translation B FAILED\n");
-
 
         goto failure;
     }
@@ -684,12 +813,6 @@ static int address_space_isolation_test(void)
      * ========================================================
      * Write different values to physical frames
      * ========================================================
-     *
-     * Direct Map:
-     *
-     *     physical -> virtual
-     *
-     * This does not depend on the current CR3 target being A/B.
      */
 
     volatile uint64_t *memory_a =
@@ -716,7 +839,6 @@ static int address_space_isolation_test(void)
 
     *memory_a =
         0xAAAAAAAAAAAAAAAAULL;
-
 
     *memory_b =
         0xBBBBBBBBBBBBBBBBULL;
@@ -878,7 +1000,6 @@ failure_destroy:
     address_space_destroy(
         space_b);
 
-
     return -1;
 }
 
@@ -940,6 +1061,7 @@ int address_space_init(void)
 
         return -1;
     }
+
 
     return 0;
 }

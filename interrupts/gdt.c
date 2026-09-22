@@ -6,7 +6,7 @@
 
 /*
  * ============================================================
- * GDT entry
+ * GDT structures
  * ============================================================
  */
 
@@ -26,12 +26,6 @@ struct gdt_entry
 } __attribute__((packed));
 
 
-/*
- * ============================================================
- * GDT pointer
- * ============================================================
- */
-
 struct gdt_ptr
 {
     uint16_t limit;
@@ -40,17 +34,12 @@ struct gdt_ptr
 } __attribute__((packed));
 
 
-extern void gdt_flush(
-    uint64_t gdt_ptr_addr
-);
-
-
 /*
  * ============================================================
  * GDT layout
  * ============================================================
  *
- * 0x00  Null
+ * 0x00  NULL
  * 0x08  Kernel Code
  * 0x10  Kernel Data
  * 0x18  TSS low
@@ -63,27 +52,45 @@ extern void gdt_flush(
 
 #define GDT_ENTRIES 7
 
-#define KERNEL_CODE_SELECTOR 0x08
-#define KERNEL_DATA_SELECTOR 0x10
-
-#define TSS_SELECTOR         0x18
-
-#define USER_CODE_SELECTOR   0x28
-#define USER_DATA_SELECTOR   0x30
-
-
-static struct gdt_entry gdt[GDT_ENTRIES];
-
-static struct gdt_ptr gdtp;
+#define GDT_KERNEL_CODE 1
+#define GDT_KERNEL_DATA 2
+#define GDT_TSS_LOW     3
+#define GDT_USER_CODE   5
+#define GDT_USER_DATA   6
 
 
 /*
  * ============================================================
- * Set normal descriptor
+ * Per-CPU GDT state
+ * ============================================================
+ */
+
+static struct gdt_entry gdt_table[GDT_MAX_CPUS][GDT_ENTRIES]
+    __attribute__((aligned(16)));
+
+static struct gdt_ptr gdt_ptr_table[GDT_MAX_CPUS]
+    __attribute__((aligned(16)));
+
+
+/*
+ * ============================================================
+ * Assembly loader
+ * ============================================================
+ */
+
+extern void gdt_flush(
+    uint64_t gdt_ptr_addr
+);
+
+
+/*
+ * ============================================================
+ * Normal descriptor
  * ============================================================
  */
 
 static void gdt_set_entry(
+    struct gdt_entry *gdt,
     int index,
     uint32_t base,
     uint32_t limit,
@@ -117,11 +124,12 @@ static void gdt_set_entry(
 
 /*
  * ============================================================
- * Set 64-bit TSS descriptor
+ * 64-bit TSS descriptor
  * ============================================================
  */
 
 static void gdt_set_tss(
+    struct gdt_entry *gdt,
     int index,
     uint64_t base,
     uint32_t limit
@@ -133,24 +141,27 @@ static void gdt_set_tss(
     descriptor |=
         (uint64_t)(limit & 0xFFFFU);
 
+
     descriptor |=
-        (base & 0xFFFFFFULL) << 16;
+        (base & 0xFFFFFFULL)
+        << 16;
+
 
     /*
-     * 0x89:
-     *
-     * P = 1
-     * DPL = 0
-     * S = 0
-     * Type = available 64-bit TSS
+     * Present
+     * DPL 0
+     * System
+     * Available 64-bit TSS
      */
 
     descriptor |=
         0x89ULL << 40;
 
+
     descriptor |=
         (uint64_t)((limit >> 16) & 0x0FU)
         << 48;
+
 
     descriptor |=
         ((base >> 24) & 0xFFULL)
@@ -158,7 +169,7 @@ static void gdt_set_tss(
 
 
     /*
-     * TSS occupies TWO GDT entries.
+     * TSS occupies entries 3 and 4.
      */
 
     ((uint64_t *)gdt)[index] =
@@ -171,53 +182,50 @@ static void gdt_set_tss(
 
 /*
  * ============================================================
- * GDT initialization
+ * CPU GDT initialization
  * ============================================================
  */
 
-void gdt_init(void)
+int gdt_init_cpu(
+    uint64_t cpu_id
+)
 {
-    gdtp.limit =
-        (sizeof(gdt) - 1);
+    if (cpu_id >= GDT_MAX_CPUS)
+    {
+        return -1;
+    }
 
-    gdtp.base =
-        (uint64_t)&gdt;
 
-
-    /*
-     * --------------------------------------------------------
-     * Null descriptor
-     * --------------------------------------------------------
-     */
-
-    gdt_set_entry(
-        0,
-        0,
-        0,
-        0,
-        0
-    );
+    struct gdt_entry *gdt =
+        gdt_table[cpu_id];
 
 
     /*
-     * --------------------------------------------------------
-     * Kernel Code
-     * --------------------------------------------------------
-     *
-     * 0x9A:
-     *
-     * Present
-     * Ring 0
-     * Code
-     * Readable
-     *
-     * 0x20:
-     *
-     * Long mode
+     * Clear entire GDT.
+     */
+
+    for (uint64_t i = 0;
+         i < GDT_ENTRIES;
+         i++)
+    {
+        gdt_set_entry(
+            gdt,
+            (int)i,
+            0,
+            0,
+            0,
+            0
+        );
+    }
+
+
+    /*
+     * Kernel Code.
      */
 
     gdt_set_entry(
-        1,
+        gdt,
+        GDT_KERNEL_CODE,
         0,
         0,
         0x9A,
@@ -226,13 +234,12 @@ void gdt_init(void)
 
 
     /*
-     * --------------------------------------------------------
-     * Kernel Data
-     * --------------------------------------------------------
+     * Kernel Data.
      */
 
     gdt_set_entry(
-        2,
+        gdt,
+        GDT_KERNEL_DATA,
         0,
         0,
         0x92,
@@ -241,37 +248,34 @@ void gdt_init(void)
 
 
     /*
-     * --------------------------------------------------------
-     * TSS
-     * --------------------------------------------------------
+     * Per-CPU TSS.
      */
 
+    const tss_t *tss =
+        tss_get_cpu(cpu_id);
+
+
+    if (tss == 0)
+    {
+        return -1;
+    }
+
+
     gdt_set_tss(
-        3,
-        (uint64_t)tss_get(),
+        gdt,
+        GDT_TSS_LOW,
+        (uint64_t)tss,
         sizeof(tss_t) - 1U
     );
 
 
     /*
-     * --------------------------------------------------------
-     * User Code
-     * --------------------------------------------------------
-     *
-     * 0xFA:
-     *
-     * Present
-     * DPL = 3
-     * Code
-     * Readable
-     *
-     * 0x20:
-     *
-     * Long mode
+     * User Code.
      */
 
     gdt_set_entry(
-        5,
+        gdt,
+        GDT_USER_CODE,
         0,
         0,
         0xFA,
@@ -280,20 +284,12 @@ void gdt_init(void)
 
 
     /*
-     * --------------------------------------------------------
-     * User Data
-     * --------------------------------------------------------
-     *
-     * 0xF2:
-     *
-     * Present
-     * DPL = 3
-     * Data
-     * Writable
+     * User Data.
      */
 
     gdt_set_entry(
-        6,
+        gdt,
+        GDT_USER_DATA,
         0,
         0,
         0xF2,
@@ -302,24 +298,34 @@ void gdt_init(void)
 
 
     /*
-     * --------------------------------------------------------
-     * Load GDT
-     * --------------------------------------------------------
+     * Descriptor pointer.
+     */
+
+    gdt_ptr_table[cpu_id].limit =
+        (uint16_t)(
+            sizeof(gdt_table[cpu_id]) - 1U
+        );
+
+    gdt_ptr_table[cpu_id].base =
+        (uint64_t)gdt;
+
+
+    /*
+     * Load GDT on THIS CPU.
      */
 
     gdt_flush(
-        (uint64_t)&gdtp
+        (uint64_t)&gdt_ptr_table[cpu_id]
     );
 
 
     /*
-     * --------------------------------------------------------
-     * Load TSS
-     * --------------------------------------------------------
+     * Load THIS CPU's TSS.
      */
 
     uint16_t selector =
         TSS_SELECTOR;
+
 
     __asm__ __volatile__(
         "ltr %0"
@@ -327,4 +333,50 @@ void gdt_init(void)
         : "rm"(selector)
         : "memory"
     );
+
+
+    return 0;
+}
+
+
+/*
+ * ============================================================
+ * BSP wrapper
+ * ============================================================
+ */
+
+void gdt_init(void)
+{
+    (void)gdt_init_cpu(0);
+}
+
+
+/*
+ * ============================================================
+ * GDT base
+ * ============================================================
+ */
+
+uint64_t gdt_get_base(
+    uint64_t cpu_id
+)
+{
+    if (cpu_id >= GDT_MAX_CPUS)
+    {
+        return 0;
+    }
+
+    return gdt_ptr_table[cpu_id].base;
+}
+
+
+/*
+ * ============================================================
+ * TSS selector
+ * ============================================================
+ */
+
+uint16_t gdt_tss_selector(void)
+{
+    return TSS_SELECTOR;
 }

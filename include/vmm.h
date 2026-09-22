@@ -13,6 +13,10 @@
 #define VMM_PAGE_PRESENT   0x001ULL
 #define VMM_PAGE_WRITABLE  0x002ULL
 #define VMM_PAGE_USER      0x004ULL
+#define VMM_PAGE_PWT        0x008ULL
+#define VMM_PAGE_PCD        0x010ULL
+#define VMM_PAGE_ACCESSED  0x020ULL
+#define VMM_PAGE_DIRTY     0x040ULL
 #define VMM_PAGE_LARGE     0x080ULL
 #define VMM_PAGE_NX        (1ULL << 63)
 
@@ -72,11 +76,29 @@ int vmm_map_page(
     uint64_t flags
 );
 
-
 int vmm_unmap_page(
     uint64_t virtual_address
 );
 
+
+/*
+ * Kernel stacks are higher-half mappings shared by every
+ * process address space.
+ */
+int vmm_map_kernel_page(
+    uint64_t virtual_address,
+    uint64_t physical_address,
+    uint64_t flags
+);
+
+int vmm_unmap_kernel_page(
+    uint64_t virtual_address
+);
+
+int vmm_share_kernel_mapping(
+    uint64_t pml4_physical,
+    uint64_t virtual_address
+);
 
 uint64_t vmm_virt_to_phys(
     uint64_t virtual_address
@@ -96,12 +118,10 @@ int vmm_map_page_in_space(
     uint64_t flags
 );
 
-
 int vmm_unmap_page_in_space(
     uint64_t pml4_physical,
     uint64_t virtual_address
 );
-
 
 uint64_t vmm_virt_to_phys_in_space(
     uint64_t pml4_physical,
@@ -119,7 +139,6 @@ void *vmm_phys_to_virt(
     uint64_t physical_address
 );
 
-
 uint64_t vmm_virt_to_phys_direct(
     uint64_t virtual_address
 );
@@ -131,17 +150,6 @@ uint64_t vmm_virt_to_phys_direct(
  * ============================================================
  */
 
-uint64_t vmm_get_page_flags_in_space(
-    uint64_t pml4_physical,
-    uint64_t virtual_address
-);
-
-/*
- * Return the flags of the page mapped at virtual_address
- * inside the specified address space.
- *
- * Returns 0 if the page is not mapped.
- */
 uint64_t vmm_get_page_flags_in_space(
     uint64_t pml4_physical,
     uint64_t virtual_address

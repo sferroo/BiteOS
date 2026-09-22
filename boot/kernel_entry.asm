@@ -16,33 +16,61 @@ header_start:
 header_end:
 
 
+; ============================================================
+; BOOTSTRAP DATA
+; ============================================================
+
 section .bss.boot nobits alloc noexec write
 
 align 4096
 
+; ============================================================
+; BOOTSTRAP PML4
+; ============================================================
+
+global p4_table
+
 p4_table:
     resb 4096
 
+
+; ============================================================
+; IDENTITY-MAPPED PDPT
+; ============================================================
+
 p3_table:
     resb 4096
+
+
+; ============================================================
+; IDENTITY-MAPPED PAGE DIRECTORIES
+;
+; 4 * 512 * 2 MiB = 4 GiB
+; ============================================================
 
 p2_tables:
     resb 4096 * 4
 
 
-; Higher-half PDPT
+; ============================================================
+; HIGHER-HALF PDPT
+; ============================================================
 
 high_p3_table:
     resb 4096
 
 
-; Higher-half page directories
+; ============================================================
+; HIGHER-HALF PAGE DIRECTORIES
+; ============================================================
 
 high_p2_tables:
     resb 4096 * 2
 
 
-; Bootstrap stack
+; ============================================================
+; BSP BOOTSTRAP STACK
+; ============================================================
 
 align 16
 
@@ -52,7 +80,38 @@ stack_bottom:
 stack_top:
 
 
-; Multiboot parameters
+; ============================================================
+; AP BOOTSTRAP STACK
+; ============================================================
+;
+; Temporary stack used while an AP transitions from:
+;
+; real mode
+;     ↓
+; protected mode
+;     ↓
+; long mode
+;     ↓
+; C
+;
+; Later SMP initialization will replace this with a
+; dedicated per-CPU stack.
+;
+; ============================================================
+
+align 16
+
+ap_stack_bottom:
+    resb 16384
+
+global ap_stack_top
+
+ap_stack_top:
+
+
+; ============================================================
+; MULTIBOOT PARAMETERS
+; ============================================================
 
 align 8
 
@@ -63,13 +122,36 @@ multiboot_info:
     resq 1
 
 
+; ============================================================
+; BOOTSTRAP GDT
+; ============================================================
+
 section .rodata.boot
 
 align 8
 
+global gdt64
+
 gdt64:
 
+    ; ========================================================
+    ; 0x00 - NULL DESCRIPTOR
+    ; ========================================================
+
     dq 0
+
+
+    ; ========================================================
+    ; 0x08 - 64-BIT KERNEL CODE
+    ;
+    ; P   = 1
+    ; S   = 1
+    ; Type= executable/readable
+    ; L   = 1
+    ;
+    ; Base = 0
+    ; Limit is ignored in 64-bit code mode.
+    ; ========================================================
 
 .code_offset:
 
@@ -79,11 +161,34 @@ gdt64:
        (1 << 47) | \
        (1 << 53)
 
+
+    ; ========================================================
+    ; 0x10 - KERNEL DATA
+    ;
+    ; Flat writable data segment.
+    ;
+    ; Required by the AP trampoline while entering
+    ; protected/long mode.
+    ; ========================================================
+
+.data_offset:
+
+    dq 0x00CF92000000FFFF
+
+
+; ============================================================
+; GDT POINTER
+; ============================================================
+
 .pointer:
 
     dw $ - gdt64 - 1
     dq gdt64
 
+
+; ============================================================
+; BSP BOOTSTRAP CODE
+; ============================================================
 
 section .text.boot
 
@@ -176,6 +281,8 @@ _start:
     ; ========================================================
     ; HIGHER-HALF PML4
     ;
+    ; Virtual:
+    ;
     ; FFFFFFFF80000000
     ;
     ; PML4 index = 511
@@ -198,7 +305,9 @@ _start:
 
 
     mov eax, high_p2_tables
+
     add eax, 4096
+
     or eax, 0x03
 
     mov [high_p3_table + 511 * 8], eax
@@ -206,8 +315,6 @@ _start:
 
     ; ========================================================
     ; HIGHER-HALF PD #0
-    ;
-    ; IMPORTANT:
     ;
     ; Virtual:
     ;
@@ -217,7 +324,7 @@ _start:
     ;
     ; 00200000
     ;
-    ; Therefore every PDE gets +00200000.
+    ; Each PDE maps a 2 MiB page.
     ; ========================================================
 
     xor ecx, ecx
@@ -246,11 +353,13 @@ _start:
     ; ========================================================
     ; HIGHER-HALF PD #1
     ;
-    ; Maps:
+    ; Virtual:
     ;
-    ; virtual FFFFFFFFC0000000
+    ; FFFFFFFFC0000000
     ;
-    ; physical 40000000 + 200000
+    ; Physical:
+    ;
+    ; 40200000
     ; ========================================================
 
     xor ecx, ecx
@@ -283,6 +392,7 @@ _start:
     ; ========================================================
 
     mov eax, p4_table
+
     mov cr3, eax
 
 
@@ -305,7 +415,9 @@ _start:
 
     rdmsr
 
-    ; LME enables long mode; NXE makes the VMM's NX stack mappings valid.
+    ; LME = Long Mode Enable
+    ; NXE = No-Execute Enable
+
     or eax, (1 << 8) | (1 << 11)
 
     wrmsr
@@ -336,12 +448,23 @@ _start:
     jmp 0x08:long_mode_start
 
 
+; ============================================================
+; 64-BIT BSP
+; ============================================================
+
 bits 64
 
 long_mode_start:
 
     ; ========================================================
     ; FLAT SEGMENTS
+    ; ========================================================
+    ;
+    ; Long mode does not use the base/limit of normal
+    ; data segments, so NULL is sufficient here.
+    ;
+    ; The AP trampoline will use 0x10 during its protected
+    ; mode transition.
     ; ========================================================
 
     xor eax, eax
@@ -356,7 +479,7 @@ long_mode_start:
 
 
     ; ========================================================
-    ; BOOTSTRAP STACK
+    ; BSP BOOTSTRAP STACK
     ; ========================================================
 
     mov rsp, stack_top
@@ -380,6 +503,10 @@ long_mode_start:
     call rax
 
 
+; ============================================================
+; BSP SHOULD NEVER RETURN FROM kernel_main
+; ============================================================
+
 .hang:
 
     cli
@@ -388,5 +515,9 @@ long_mode_start:
 
     jmp .hang
 
+
+; ============================================================
+; GNU STACK NOTE
+; ============================================================
 
 section .note.GNU-stack noalloc noexec nowrite progbits

@@ -419,19 +419,6 @@ uint64_t pmm_available_memory_bytes(void)
     return available_memory_bytes;
 }
 
-static void serial_write_u64(uint64_t value)
-{
-    char buffer[21];
-    uint64_t index = sizeof(buffer) - 1;
-    buffer[index] = '\0';
-
-    do {
-        buffer[--index] = (char)('0' + (value % 10ULL));
-        value /= 10ULL;
-    } while (value != 0);
-
-    serial_write_string(&buffer[index]);
-}
 
 void pmm_dump_stats(void)
 {

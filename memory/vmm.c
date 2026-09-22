@@ -887,6 +887,133 @@ int vmm_unmap_page(uint64_t virtual_address)
 
 /*
  * ============================================================
+ * Kernel-global mappings
+ * ============================================================
+ */
+
+int vmm_map_kernel_page(
+    uint64_t virtual_address,
+    uint64_t physical_address,
+    uint64_t flags
+)
+{
+    int result =
+        vmm_map_page_in_space(
+            kernel_pml4_physical,
+            virtual_address,
+            physical_address,
+            flags
+        );
+
+    if (result == 0 &&
+        get_current_cr3() == kernel_pml4_physical)
+    {
+        invalidate_page(
+            virtual_address
+        );
+    }
+
+    return result;
+}
+
+
+int vmm_unmap_kernel_page(
+    uint64_t virtual_address
+)
+{
+    if (!is_canonical_address(virtual_address))
+        return -1;
+
+    if (virtual_address &
+        (VMM_PAGE_SIZE_4K - 1ULL))
+    {
+        return -1;
+    }
+
+    uint64_t *page_entry =
+        get_page_entry_from_pml4(
+            pml4,
+            virtual_address,
+            0
+        );
+
+    if (page_entry == 0 ||
+        !(*page_entry & VMM_PAGE_PRESENT))
+    {
+        return -1;
+    }
+
+    /*
+     * Keep the shared page-table subtree allocated.  Process
+     * PML4 entries may already reference it.
+     */
+    *page_entry = 0;
+
+    if (get_current_cr3() == kernel_pml4_physical)
+    {
+        invalidate_page(
+            virtual_address
+        );
+    }
+
+    return 0;
+}
+
+
+int vmm_share_kernel_mapping(
+    uint64_t pml4_physical,
+    uint64_t virtual_address
+)
+{
+    if (!is_canonical_address(virtual_address))
+        return -1;
+
+    if (((virtual_address >> 47) & 1ULL) == 0)
+        return -1;
+
+    if (pml4_physical == 0)
+        return -1;
+
+    uint64_t pml4_index =
+        (virtual_address >> 39) & 0x1FFULL;
+
+    uint64_t kernel_entry =
+        pml4[pml4_index];
+
+    if (!(kernel_entry & VMM_PAGE_PRESENT))
+        return -1;
+
+    uint64_t *target_pml4 =
+        pml4_from_physical(
+            pml4_physical
+        );
+
+    if (target_pml4 == 0)
+        return -1;
+
+    uint64_t target_entry =
+        target_pml4[pml4_index];
+
+    uint64_t software_mask =
+        ~(VMM_PAGE_ACCESSED |
+          VMM_PAGE_DIRTY);
+
+    if ((target_entry & VMM_PAGE_PRESENT) &&
+        (target_entry & software_mask) !=
+        (kernel_entry & software_mask))
+    {
+        return -1;
+    }
+
+    target_pml4[pml4_index] =
+        kernel_entry;
+
+    return 0;
+}
+
+
+/*
+ * ============================================================
  * Virtual -> Physical
  * ============================================================
  */

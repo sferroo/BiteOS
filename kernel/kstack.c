@@ -2,12 +2,50 @@
 
 #include "pmm.h"
 #include "vmm.h"
+#include "address_space.h"
 #include "serial.h"
 
 
 /*
  * ============================================================
- * Internal configuration
+ * Kernel Stack Manager
+ * ============================================================
+ *
+ * Layout di ogni kernel stack:
+ *
+ *     +---------------------------+
+ *     |       Stack pages         |
+ *     |        4 x 4 KiB          |
+ *     +---------------------------+
+ *     |        Guard page         |
+ *     |          4 KiB             |
+ *     +---------------------------+
+ *
+ *
+ * Virtual address:
+ *
+ *     KSTACK_BASE
+ *          |
+ *          v
+ *     +-----------+
+ *     | guard     |
+ *     +-----------+
+ *     | stack     |
+ *     +-----------+
+ *     | stack     |
+ *     +-----------+
+ *     | stack     |
+ *     +-----------+
+ *     | stack     |
+ *     +-----------+
+ *
+ * ============================================================
+ */
+
+
+/*
+ * ============================================================
+ * Configuration
  * ============================================================
  */
 
@@ -15,11 +53,11 @@
 
 
 /*
- * Each stack occupies:
+ * One slot contains:
  *
- *     guard page + 4 stack pages
- *
- * = 5 pages total.
+ *     1 guard page
+ *     +
+ *     KSTACK_PAGE_COUNT stack pages
  */
 
 #define KSTACK_SLOT_SIZE \
@@ -34,19 +72,31 @@
 
 static int kstack_ready = 0;
 
+
+/*
+ * Next virtual slot.
+ *
+ * For now slots are allocated monotonically.
+ * Slot reuse can be added later once the basic manager
+ * is completely stable.
+ */
+
 static uint64_t next_stack_slot = 0;
 
 
 /*
  * ============================================================
- * Address calculation
+ * Internal helpers
  * ============================================================
  */
 
-static uint64_t kstack_virtual_base(uint64_t slot)
+static uint64_t kstack_virtual_base(
+    uint64_t slot
+)
 {
-    return KSTACK_BASE +
-           (slot * KSTACK_SLOT_SIZE);
+    return
+        KSTACK_BASE +
+        (slot * KSTACK_SLOT_SIZE);
 }
 
 
@@ -59,6 +109,7 @@ static uint64_t kstack_virtual_base(uint64_t slot)
 int kstack_init(void)
 {
     kstack_ready = 0;
+
     next_stack_slot = 0;
 
     kstack_ready = 1;
@@ -73,21 +124,40 @@ int kstack_init(void)
 
 /*
  * ============================================================
- * Create stack
+ * Create kernel stack
  * ============================================================
  */
 
-int kstack_create(kernel_stack_t *stack)
+int kstack_create(
+    kernel_stack_t *stack
+)
 {
     if (!kstack_ready)
+    {
+        serial_write_string(
+            "KSTACK: manager not initialized\n"
+        );
+
         return -1;
+    }
+
 
     if (stack == 0)
+    {
+        serial_write_string(
+            "KSTACK: NULL descriptor\n"
+        );
+
         return -1;
+    }
+
 
     /*
-     * Find next virtual slot.
+     * ========================================================
+     * Find virtual slot
+     * ========================================================
      */
+
     if (next_stack_slot >= KSTACK_MAX)
     {
         serial_write_string(
@@ -97,34 +167,54 @@ int kstack_create(kernel_stack_t *stack)
         return -1;
     }
 
+
     uint64_t slot =
         next_stack_slot++;
 
     uint64_t base =
-        kstack_virtual_base(slot);
+        kstack_virtual_base(
+            slot
+        );
+
 
     /*
-     * Guard page is the first page.
-     *
-     * It remains completely unmapped.
+     * ========================================================
+     * Virtual layout
+     * ========================================================
      */
-    uint64_t guard =
+
+    /*
+     * First page is the guard page.
+     */
+
+    uint64_t guard_page =
         base;
 
 
     /*
-     * Stack starts after guard page.
+     * Stack starts immediately after guard page.
      */
-    uint64_t stack_base =
-        base + KSTACK_PAGE_SIZE;
 
-    uint64_t stack_top =
-        stack_base + KSTACK_SIZE;
+    uint64_t stack_base =
+        base +
+        KSTACK_PAGE_SIZE;
 
 
     /*
-     * Clear descriptor.
+     * Stack top is one byte past the last stack page.
      */
+
+    uint64_t stack_top =
+        stack_base +
+        KSTACK_SIZE;
+
+
+    /*
+     * ========================================================
+     * Initialize descriptor
+     * ========================================================
+     */
+
     stack->virtual_base =
         stack_base;
 
@@ -132,31 +222,41 @@ int kstack_create(kernel_stack_t *stack)
         stack_top;
 
     stack->guard_page =
-        guard;
+        guard_page;
 
     stack->page_count =
         KSTACK_PAGE_COUNT;
 
-    stack->active = 0;
+    stack->active =
+        0;
 
 
-    for (uint64_t i = 0;
-         i < KSTACK_PAGE_COUNT;
-         i++)
+    for (
+        uint64_t i = 0;
+        i < KSTACK_PAGE_COUNT;
+        i++
+    )
     {
-        stack->physical_pages[i] = 0;
+        stack->physical_pages[i] =
+            0;
     }
 
 
     /*
-     * Allocate physical pages.
+     * ========================================================
+     * Allocate physical pages
+     * ========================================================
      */
-    for (uint64_t i = 0;
-         i < KSTACK_PAGE_COUNT;
-         i++)
+
+    for (
+        uint64_t i = 0;
+        i < KSTACK_PAGE_COUNT;
+        i++
+    )
     {
         uint64_t physical =
             pmm_alloc_page();
+
 
         if (physical == 0)
         {
@@ -164,25 +264,40 @@ int kstack_create(kernel_stack_t *stack)
                 "KSTACK: physical allocation FAILED\n"
             );
 
+
             /*
-             * Cleanup already allocated pages.
+             * Free pages already allocated.
              */
-            for (uint64_t j = 0;
-                 j < i;
-                 j++)
+
+            for (
+                uint64_t j = 0;
+                j < i;
+                j++
+            )
             {
-                if (stack->physical_pages[j] != 0)
+                if (
+                    stack->physical_pages[j] != 0
+                )
                 {
                     pmm_free_page(
                         stack->physical_pages[j]
                     );
 
-                    stack->physical_pages[j] = 0;
+                    stack->physical_pages[j] =
+                        0;
                 }
             }
 
+
+            stack->virtual_base = 0;
+            stack->virtual_top = 0;
+            stack->guard_page = 0;
+            stack->page_count = 0;
+            stack->active = 0;
+
             return -1;
         }
+
 
         stack->physical_pages[i] =
             physical;
@@ -190,82 +305,271 @@ int kstack_create(kernel_stack_t *stack)
 
 
     /*
-     * Map each stack page.
+     * ========================================================
+     * Map stack pages
+     * ========================================================
      *
-     * Kernel stack:
+     * Stack permissions:
      *
-     * PRESENT
-     * WRITABLE
+     *     PRESENT
+     *     WRITABLE
+     *     NX
      *
-     * NX is intentionally enabled because
-     * the stack must never contain executable code.
+     * NX is important because kernel stacks must not be
+     * executable memory.
      */
-    for (uint64_t i = 0;
-         i < KSTACK_PAGE_COUNT;
-         i++)
+
+    for (
+        uint64_t i = 0;
+        i < KSTACK_PAGE_COUNT;
+        i++
+    )
     {
         uint64_t virtual_address =
             stack_base +
             (i * KSTACK_PAGE_SIZE);
 
-        int result =
-            vmm_map_page(
+
+        uint64_t physical =
+            stack->physical_pages[i];
+
+
+        if (
+            vmm_map_kernel_page(
                 virtual_address,
-                stack->physical_pages[i],
+                physical,
                 VMM_PAGE_PRESENT |
                 VMM_PAGE_WRITABLE |
                 VMM_PAGE_NX
-            );
-
-        if (result != 0)
+            ) != 0
+        )
         {
             serial_write_string(
                 "KSTACK: virtual mapping FAILED\n"
             );
 
+
             /*
              * Unmap pages already mapped.
              */
-            for (uint64_t j = 0;
-                 j < i;
-                 j++)
+
+            for (
+                uint64_t j = 0;
+                j < i;
+                j++
+            )
             {
                 uint64_t mapped_address =
                     stack_base +
                     (j * KSTACK_PAGE_SIZE);
 
-                vmm_unmap_page(
-                    mapped_address
-                );
-            }
 
-            /*
-             * Free all physical pages.
-             */
-            for (uint64_t j = 0;
-                 j < KSTACK_PAGE_COUNT;
-                 j++)
-            {
-                if (stack->physical_pages[j] != 0)
+                if (
+                    vmm_unmap_kernel_page(
+                        mapped_address
+                    ) != 0
+                )
                 {
-                    pmm_free_page(
-                        stack->physical_pages[j]
+                    serial_write_string(
+                        "KSTACK: cleanup unmap FAILED\n"
                     );
-
-                    stack->physical_pages[j] = 0;
                 }
             }
+
+
+            /*
+             * Free every physical page.
+             */
+
+            for (
+                uint64_t j = 0;
+                j < KSTACK_PAGE_COUNT;
+                j++
+            )
+            {
+                if (
+                    stack->physical_pages[j] != 0
+                )
+                {
+                    if (
+                        pmm_free_page(
+                            stack->physical_pages[j]
+                        ) != 0
+                    )
+                    {
+                        serial_write_string(
+                            "KSTACK: cleanup physical free FAILED\n"
+                        );
+                    }
+
+                    stack->physical_pages[j] =
+                        0;
+                }
+            }
+
+
+            stack->virtual_base = 0;
+            stack->virtual_top = 0;
+            stack->guard_page = 0;
+            stack->page_count = 0;
+            stack->active = 0;
 
             return -1;
         }
     }
 
 
-    stack->active = 1;
+    /*
+     * ========================================================
+     * Share kernel stack mappings
+     * ========================================================
+     *
+     * Address spaces created before this stack do not yet own
+     * its PML4 subtree.  Share the subtree, not an identity
+     * mapping: all future KSTACK pages in this region are then
+     * visible from every process CR3.
+     */
+
+    if (
+        address_space_share_kernel_mapping(
+            stack_base
+        ) != 0
+    )
+    {
+        serial_write_string(
+            "KSTACK: kernel mapping share FAILED\n"
+        );
+
+        for (
+            uint64_t i = 0;
+            i < KSTACK_PAGE_COUNT;
+            i++
+        )
+        {
+            uint64_t virtual_address =
+                stack_base +
+                (i * KSTACK_PAGE_SIZE);
+
+            vmm_unmap_kernel_page(
+                virtual_address
+            );
+        }
+
+        for (
+            uint64_t i = 0;
+            i < KSTACK_PAGE_COUNT;
+            i++
+        )
+        {
+            if (stack->physical_pages[i] != 0)
+            {
+                pmm_free_page(
+                    stack->physical_pages[i]
+                );
+
+                stack->physical_pages[i] =
+                    0;
+            }
+        }
+
+        stack->virtual_base = 0;
+        stack->virtual_top = 0;
+        stack->guard_page = 0;
+        stack->page_count = 0;
+        stack->active = 0;
+
+        return -1;
+    }
+
+
+    /*
+     * ========================================================
+     * Guard page verification
+     * ========================================================
+     *
+     * We do not map the guard page.
+     */
+
+    if (
+        vmm_virt_to_phys(
+            guard_page
+        ) != 0
+    )
+    {
+        serial_write_string(
+            "KSTACK: guard page unexpectedly mapped\n"
+        );
+
+
+        /*
+         * Roll back stack mappings.
+         */
+
+        for (
+            uint64_t i = 0;
+            i < KSTACK_PAGE_COUNT;
+            i++
+        )
+        {
+            uint64_t virtual_address =
+                stack_base +
+                (i * KSTACK_PAGE_SIZE);
+
+
+            vmm_unmap_kernel_page(
+                virtual_address
+            );
+        }
+
+
+        /*
+         * Free physical pages.
+         */
+
+        for (
+            uint64_t i = 0;
+            i < KSTACK_PAGE_COUNT;
+            i++
+        )
+        {
+            if (
+                stack->physical_pages[i] != 0
+            )
+            {
+                pmm_free_page(
+                    stack->physical_pages[i]
+                );
+
+                stack->physical_pages[i] =
+                    0;
+            }
+        }
+
+
+        stack->virtual_base = 0;
+        stack->virtual_top = 0;
+        stack->guard_page = 0;
+        stack->page_count = 0;
+        stack->active = 0;
+
+        return -1;
+    }
+
+
+    /*
+     * ========================================================
+     * Stack is ready
+     * ========================================================
+     */
+
+    stack->active =
+        1;
+
 
     serial_write_string(
         "KSTACK: created\n"
     );
+
 
     return 0;
 }
@@ -273,32 +577,72 @@ int kstack_create(kernel_stack_t *stack)
 
 /*
  * ============================================================
- * Destroy stack
+ * Destroy kernel stack
  * ============================================================
  */
 
-int kstack_destroy(kernel_stack_t *stack)
+int kstack_destroy(
+    kernel_stack_t *stack
+)
 {
+    /*
+     * ========================================================
+     * Validate descriptor
+     * ========================================================
+     */
+
     if (stack == 0)
+    {
+        serial_write_string(
+            "KSTACK: destroy NULL descriptor\n"
+        );
+
         return -1;
+    }
+
 
     if (!stack->active)
+    {
+        serial_write_string(
+            "KSTACK: destroy inactive stack\n"
+        );
+
         return -1;
+    }
+
+
+    serial_write_string(
+        "KSTACK: destroy begin\n"
+    );
 
 
     /*
-     * Unmap stack pages.
+     * ========================================================
+     * Unmap stack pages
+     * ========================================================
      */
-    for (uint64_t i = 0;
-         i < KSTACK_PAGE_COUNT;
-         i++)
+
+    for (
+        uint64_t i = 0;
+        i < KSTACK_PAGE_COUNT;
+        i++
+    )
     {
         uint64_t virtual_address =
             stack->virtual_base +
             (i * KSTACK_PAGE_SIZE);
 
-        if (vmm_unmap_page(
-                virtual_address) != 0)
+
+        serial_write_string(
+            "KSTACK: unmapping page\n"
+        );
+
+
+        if (
+            vmm_unmap_kernel_page(
+                virtual_address
+            ) != 0
+        )
         {
             serial_write_string(
                 "KSTACK: unmap FAILED\n"
@@ -309,40 +653,81 @@ int kstack_destroy(kernel_stack_t *stack)
     }
 
 
+    serial_write_string(
+        "KSTACK: all pages unmapped\n"
+    );
+
+
     /*
-     * Release physical pages.
+     * ========================================================
+     * Free physical pages
+     * ========================================================
      */
-    for (uint64_t i = 0;
-         i < KSTACK_PAGE_COUNT;
-         i++)
+
+    for (
+        uint64_t i = 0;
+        i < KSTACK_PAGE_COUNT;
+        i++
+    )
     {
-        if (stack->physical_pages[i] != 0)
+        uint64_t physical =
+            stack->physical_pages[i];
+
+
+        if (physical == 0)
+            continue;
+
+
+        serial_write_string(
+            "KSTACK: freeing physical page\n"
+        );
+
+
+        if (
+            pmm_free_page(
+                physical
+            ) != 0
+        )
         {
-            if (pmm_free_page(
-                    stack->physical_pages[i]) != 0)
-            {
-                serial_write_string(
-                    "KSTACK: physical free FAILED\n"
-                );
+            serial_write_string(
+                "KSTACK: physical free FAILED\n"
+            );
 
-                return -1;
-            }
-
-            stack->physical_pages[i] = 0;
+            return -1;
         }
+
+
+        stack->physical_pages[i] =
+            0;
     }
 
 
-    stack->virtual_base = 0;
-    stack->virtual_top = 0;
-    stack->guard_page = 0;
-    stack->page_count = 0;
-    stack->active = 0;
+    /*
+     * ========================================================
+     * Clear descriptor
+     * ========================================================
+     */
+
+    stack->virtual_base =
+        0;
+
+    stack->virtual_top =
+        0;
+
+    stack->guard_page =
+        0;
+
+    stack->page_count =
+        0;
+
+    stack->active =
+        0;
 
 
     serial_write_string(
         "KSTACK: destroyed\n"
     );
+
 
     return 0;
 }
@@ -350,7 +735,7 @@ int kstack_destroy(kernel_stack_t *stack)
 
 /*
  * ============================================================
- * Stack top
+ * Get stack top
  * ============================================================
  */
 
@@ -361,8 +746,10 @@ uint64_t kstack_top(
     if (stack == 0)
         return 0;
 
+
     if (!stack->active)
         return 0;
+
 
     return stack->virtual_top;
 }
@@ -370,7 +757,7 @@ uint64_t kstack_top(
 
 /*
  * ============================================================
- * Self test
+ * Self-test
  * ============================================================
  */
 
@@ -386,13 +773,56 @@ int kstack_self_test(void)
 
 
     /*
-     * --------------------------------------------------------
-     * Create A
-     * --------------------------------------------------------
+     * Initialize descriptors defensively.
      */
 
-    if (kstack_create(
-            &stack_a) != 0)
+    stack_a.virtual_base = 0;
+    stack_a.virtual_top = 0;
+    stack_a.guard_page = 0;
+    stack_a.page_count = 0;
+    stack_a.active = 0;
+
+
+    for (
+        uint64_t i = 0;
+        i < KSTACK_PAGE_COUNT;
+        i++
+    )
+    {
+        stack_a.physical_pages[i] =
+            0;
+    }
+
+
+    stack_b.virtual_base = 0;
+    stack_b.virtual_top = 0;
+    stack_b.guard_page = 0;
+    stack_b.page_count = 0;
+    stack_b.active = 0;
+
+
+    for (
+        uint64_t i = 0;
+        i < KSTACK_PAGE_COUNT;
+        i++
+    )
+    {
+        stack_b.physical_pages[i] =
+            0;
+    }
+
+
+    /*
+     * ========================================================
+     * Create A
+     * ========================================================
+     */
+
+    if (
+        kstack_create(
+            &stack_a
+        ) != 0
+    )
     {
         serial_write_string(
             "KSTACK: allocation A FAILED\n"
@@ -401,30 +831,37 @@ int kstack_self_test(void)
         return -1;
     }
 
+
     serial_write_string(
         "KSTACK: allocation A -> OK\n"
     );
 
 
     /*
-     * --------------------------------------------------------
+     * ========================================================
      * Create B
-     * --------------------------------------------------------
+     * ========================================================
      */
 
-    if (kstack_create(
-            &stack_b) != 0)
+    if (
+        kstack_create(
+            &stack_b
+        ) != 0
+    )
     {
         serial_write_string(
             "KSTACK: allocation B FAILED\n"
         );
 
+
         kstack_destroy(
             &stack_a
         );
 
+
         return -1;
     }
+
 
     serial_write_string(
         "KSTACK: allocation B -> OK\n"
@@ -432,13 +869,15 @@ int kstack_self_test(void)
 
 
     /*
-     * --------------------------------------------------------
+     * ========================================================
      * Virtual isolation
-     * --------------------------------------------------------
+     * ========================================================
      */
 
-    if (stack_a.virtual_base ==
-        stack_b.virtual_base)
+    if (
+        stack_a.virtual_base ==
+        stack_b.virtual_base
+    )
     {
         serial_write_string(
             "KSTACK: virtual isolation FAILED\n"
@@ -447,27 +886,34 @@ int kstack_self_test(void)
         goto failure;
     }
 
+
     serial_write_string(
         "KSTACK: virtual isolation -> OK\n"
     );
 
 
     /*
-     * --------------------------------------------------------
+     * ========================================================
      * Physical isolation
-     * --------------------------------------------------------
+     * ========================================================
      */
 
-    for (uint64_t i = 0;
-         i < KSTACK_PAGE_COUNT;
-         i++)
+    for (
+        uint64_t i = 0;
+        i < KSTACK_PAGE_COUNT;
+        i++
+    )
     {
-        for (uint64_t j = 0;
-             j < KSTACK_PAGE_COUNT;
-             j++)
+        for (
+            uint64_t j = 0;
+            j < KSTACK_PAGE_COUNT;
+            j++
+        )
         {
-            if (stack_a.physical_pages[i] ==
-                stack_b.physical_pages[j])
+            if (
+                stack_a.physical_pages[i] ==
+                stack_b.physical_pages[j]
+            )
             {
                 serial_write_string(
                     "KSTACK: physical isolation FAILED\n"
@@ -478,21 +924,23 @@ int kstack_self_test(void)
         }
     }
 
+
     serial_write_string(
         "KSTACK: physical isolation -> OK\n"
     );
 
 
     /*
-     * --------------------------------------------------------
+     * ========================================================
      * Guard page
-     * --------------------------------------------------------
-     *
-     * The guard page must not be mapped.
+     * ========================================================
      */
 
-    if (vmm_virt_to_phys(
-            stack_a.guard_page) != 0)
+    if (
+        vmm_virt_to_phys(
+            stack_a.guard_page
+        ) != 0
+    )
     {
         serial_write_string(
             "KSTACK: guard page FAILED\n"
@@ -501,20 +949,62 @@ int kstack_self_test(void)
         goto failure;
     }
 
+
     serial_write_string(
         "KSTACK: guard page -> OK\n"
     );
 
 
     /*
-     * --------------------------------------------------------
-     * RSP initialization
-     * --------------------------------------------------------
+     * ========================================================
+     * Stack mapping verification
+     * ========================================================
      */
 
-    if (kstack_top(
-            &stack_a) !=
-        stack_a.virtual_top)
+    for (
+        uint64_t i = 0;
+        i < KSTACK_PAGE_COUNT;
+        i++
+    )
+    {
+        uint64_t virtual_address =
+            stack_a.virtual_base +
+            (i * KSTACK_PAGE_SIZE);
+
+
+        if (
+            vmm_virt_to_phys(
+                virtual_address
+            ) !=
+            stack_a.physical_pages[i]
+        )
+        {
+            serial_write_string(
+                "KSTACK: mapping verification FAILED\n"
+            );
+
+            goto failure;
+        }
+    }
+
+
+    serial_write_string(
+        "KSTACK: mapping verification -> OK\n"
+    );
+
+
+    /*
+     * ========================================================
+     * RSP initialization
+     * ========================================================
+     */
+
+    if (
+        kstack_top(
+            &stack_a
+        ) !=
+        stack_a.virtual_top
+    )
     {
         serial_write_string(
             "KSTACK: RSP initialization FAILED\n"
@@ -523,19 +1013,37 @@ int kstack_self_test(void)
         goto failure;
     }
 
+
+    if (
+        kstack_top(
+            &stack_a
+        ) == 0
+    )
+    {
+        serial_write_string(
+            "KSTACK: invalid RSP -> FAILED\n"
+        );
+
+        goto failure;
+    }
+
+
     serial_write_string(
         "KSTACK: RSP initialization -> OK\n"
     );
 
 
     /*
-     * --------------------------------------------------------
+     * ========================================================
      * Cleanup A
-     * --------------------------------------------------------
+     * ========================================================
      */
 
-    if (kstack_destroy(
-            &stack_a) != 0)
+    if (
+        kstack_destroy(
+            &stack_a
+        ) != 0
+    )
     {
         serial_write_string(
             "KSTACK: cleanup A FAILED\n"
@@ -544,19 +1052,60 @@ int kstack_self_test(void)
         goto failure_b;
     }
 
+
     serial_write_string(
         "KSTACK: cleanup A -> OK\n"
     );
 
 
     /*
-     * --------------------------------------------------------
-     * Cleanup B
-     * --------------------------------------------------------
+     * ========================================================
+     * Verify A is completely destroyed
+     * ========================================================
      */
 
-    if (kstack_destroy(
-            &stack_b) != 0)
+    if (
+        stack_a.active != 0
+    )
+    {
+        serial_write_string(
+            "KSTACK: descriptor A still active\n"
+        );
+
+        goto failure_b;
+    }
+
+
+    if (
+        stack_a.virtual_base != 0 ||
+        stack_a.virtual_top != 0 ||
+        stack_a.guard_page != 0
+    )
+    {
+        serial_write_string(
+            "KSTACK: descriptor A cleanup FAILED\n"
+        );
+
+        goto failure_b;
+    }
+
+
+    serial_write_string(
+        "KSTACK: descriptor cleanup A -> OK\n"
+    );
+
+
+    /*
+     * ========================================================
+     * Cleanup B
+     * ========================================================
+     */
+
+    if (
+        kstack_destroy(
+            &stack_b
+        ) != 0
+    )
     {
         serial_write_string(
             "KSTACK: cleanup B FAILED\n"
@@ -565,31 +1114,83 @@ int kstack_self_test(void)
         return -1;
     }
 
+
     serial_write_string(
         "KSTACK: cleanup B -> OK\n"
     );
 
 
+    /*
+     * ========================================================
+     * Verify B is completely destroyed
+     * ========================================================
+     */
+
+    if (
+        stack_b.active != 0
+    )
+    {
+        serial_write_string(
+            "KSTACK: descriptor B still active\n"
+        );
+
+        return -1;
+    }
+
+
+    serial_write_string(
+        "KSTACK: descriptor cleanup B -> OK\n"
+    );
+
+
+    /*
+     * ========================================================
+     * Final result
+     * ========================================================
+     */
+
     serial_write_string(
         "KSTACK: self-test OK\n"
     );
 
+
     return 0;
 
 
+/*
+ * ============================================================
+ * Failure path
+ * ============================================================
+ */
+
 failure:
-    kstack_destroy(
-        &stack_a
-    );
+
+    if (
+        stack_a.active
+    )
+    {
+        kstack_destroy(
+            &stack_a
+        );
+    }
+
 
 failure_b:
-    kstack_destroy(
-        &stack_b
-    );
+
+    if (
+        stack_b.active
+    )
+    {
+        kstack_destroy(
+            &stack_b
+        );
+    }
+
 
     serial_write_string(
         "KSTACK: self-test FAILED\n"
     );
+
 
     return -1;
 }

@@ -6,6 +6,7 @@ GDB = gdb
 
 CFLAGS = -std=c17 \
          -ffreestanding \
+         -g \
          -m64 \
          -mcmodel=kernel \
          -fno-pie \
@@ -38,9 +39,11 @@ C_SOURCES = $(wildcard kernel/*.c) \
 
 
 ASM_SOURCES = boot/kernel_entry.asm \
+              boot/ap_trampoline.asm \
               $(wildcard interrupts/*.asm) \
               $(wildcard kernel/*.asm) \
               user/user_entry.asm
+
 
 C_OBJECTS = $(C_SOURCES:.c=.o)
 
@@ -60,7 +63,7 @@ all: kernel.bin
 
 
 %.o: %.asm
-	$(ASM) -f elf64 $< -o $@
+	$(ASM) -f elf64 -g -F dwarf $< -o $@
 
 
 kernel.bin: $(ASM_OBJECTS) $(C_OBJECTS)
@@ -81,7 +84,7 @@ run: MicroKernel.iso
 	qemu-system-x86_64 \
 		-cdrom MicroKernel.iso \
 		-boot d \
-		-serial stdio
+		-serial file:serial.log
 
 
 debug: MicroKernel.iso

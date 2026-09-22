@@ -1,4 +1,5 @@
 #include "context.h"
+
 #include "serial.h"
 
 
@@ -17,6 +18,10 @@ void context_init(
     if (context == 0)
         return;
 
+    /*
+     * stack_top is reserved for the future initial kernel
+     * stack construction.
+     */
     (void)stack_top;
 
 
@@ -38,9 +43,9 @@ void context_init(
     context->r14 = 0;
     context->r15 = 0;
 
-
     context->vector = 0;
     context->error_code = 0;
+
     context->rip = rip;
     context->cs = CONTEXT_KERNEL_CS;
     context->rflags = CONTEXT_DEFAULT_RFLAGS;
@@ -83,11 +88,18 @@ void context_init_user(
 
 
     /*
-     * User RIP.
+     * No hardware interrupt/error code is associated with
+     * a freshly created context.
      */
 
     context->vector = 0;
     context->error_code = 0;
+
+
+    /*
+     * User instruction pointer.
+     */
+
     context->rip = rip;
 
 
@@ -95,24 +107,23 @@ void context_init_user(
      * Ring 3 code selector.
      */
 
-    context->cs =
-        CONTEXT_USER_CS;
+    context->cs = CONTEXT_USER_CS;
 
 
     /*
      * Interrupts enabled.
      */
 
-    context->rflags =
-        CONTEXT_DEFAULT_RFLAGS;
+    context->rflags = CONTEXT_DEFAULT_RFLAGS;
 
 
     /*
-     * User stack.
+     * The current 160-byte context does not contain the
+     * privilege-transition RSP/SS pair.
+     *
+     * Those fields belong to the future Ring 3 return frame.
      */
 
-    /* Ring 3 RSP/SS live in the future user-return frame, not this
-     * kernel-only context layout. */
     (void)rsp;
 }
 
@@ -151,9 +162,118 @@ void context_clear(
 
     context->vector = 0;
     context->error_code = 0;
+
     context->rip = 0;
     context->cs = 0;
     context->rflags = 0;
+}
+
+
+/*
+ * ============================================================
+ * Layout self-test
+ * ============================================================
+ */
+
+static int context_layout_self_test(void)
+{
+    serial_write_string(
+        "CONTEXT: layout self-test\n"
+    );
+
+
+    if (sizeof(cpu_context_t) != CPU_CONTEXT_SIZE)
+    {
+        serial_write_string(
+            "CONTEXT: size FAILED\n"
+        );
+
+        return -1;
+    }
+
+
+    if (__builtin_offsetof(cpu_context_t, rax) !=
+        CPU_CONTEXT_RAX_OFFSET)
+    {
+        serial_write_string(
+            "CONTEXT: RAX offset FAILED\n"
+        );
+
+        return -1;
+    }
+
+
+    if (__builtin_offsetof(cpu_context_t, r15) !=
+        CPU_CONTEXT_R15_OFFSET)
+    {
+        serial_write_string(
+            "CONTEXT: R15 offset FAILED\n"
+        );
+
+        return -1;
+    }
+
+
+    if (__builtin_offsetof(cpu_context_t, vector) !=
+        CPU_CONTEXT_VECTOR_OFFSET)
+    {
+        serial_write_string(
+            "CONTEXT: vector offset FAILED\n"
+        );
+
+        return -1;
+    }
+
+
+    if (__builtin_offsetof(cpu_context_t, error_code) !=
+        CPU_CONTEXT_ERROR_OFFSET)
+    {
+        serial_write_string(
+            "CONTEXT: error offset FAILED\n"
+        );
+
+        return -1;
+    }
+
+
+    if (__builtin_offsetof(cpu_context_t, rip) !=
+        CPU_CONTEXT_RIP_OFFSET)
+    {
+        serial_write_string(
+            "CONTEXT: RIP offset FAILED\n"
+        );
+
+        return -1;
+    }
+
+
+    if (__builtin_offsetof(cpu_context_t, cs) !=
+        CPU_CONTEXT_CS_OFFSET)
+    {
+        serial_write_string(
+            "CONTEXT: CS offset FAILED\n"
+        );
+
+        return -1;
+    }
+
+
+    if (__builtin_offsetof(cpu_context_t, rflags) !=
+        CPU_CONTEXT_RFLAGS_OFFSET)
+    {
+        serial_write_string(
+            "CONTEXT: RFLAGS offset FAILED\n"
+        );
+
+        return -1;
+    }
+
+
+    serial_write_string(
+        "CONTEXT: layout -> OK\n"
+    );
+
+    return 0;
 }
 
 
@@ -170,12 +290,22 @@ int context_self_test(void)
     );
 
 
+    /*
+     * Verify C/Assembly layout first.
+     */
+
+    if (context_layout_self_test() != 0)
+        return -1;
+
+
     cpu_context_t kernel_context;
     cpu_context_t user_context;
 
 
     /*
-     * Kernel context.
+     * ========================================================
+     * Kernel context
+     * ========================================================
      */
 
     context_init(
@@ -196,13 +326,37 @@ int context_self_test(void)
     }
 
 
+    if (kernel_context.rip !=
+        0xFFFFFFFF80001000ULL)
+    {
+        serial_write_string(
+            "CONTEXT: kernel RIP FAILED\n"
+        );
+
+        return -1;
+    }
+
+
+    if (kernel_context.rflags !=
+        CONTEXT_DEFAULT_RFLAGS)
+    {
+        serial_write_string(
+            "CONTEXT: kernel RFLAGS FAILED\n"
+        );
+
+        return -1;
+    }
+
+
     serial_write_string(
         "CONTEXT: kernel segments -> OK\n"
     );
 
 
     /*
-     * User context.
+     * ========================================================
+     * User context
+     * ========================================================
      */
 
     context_init_user(
@@ -234,13 +388,26 @@ int context_self_test(void)
     }
 
 
+    if (user_context.rflags !=
+        CONTEXT_DEFAULT_RFLAGS)
+    {
+        serial_write_string(
+            "CONTEXT: user RFLAGS FAILED\n"
+        );
+
+        return -1;
+    }
+
+
     serial_write_string(
         "CONTEXT: user segments -> OK\n"
     );
 
 
     /*
-     * Clear.
+     * ========================================================
+     * Clear
+     * ========================================================
      */
 
     context_clear(
@@ -250,7 +417,9 @@ int context_self_test(void)
 
     if (user_context.rip != 0 ||
         user_context.cs != 0 ||
-        user_context.vector != 0)
+        user_context.vector != 0 ||
+        user_context.error_code != 0 ||
+        user_context.rflags != 0)
     {
         serial_write_string(
             "CONTEXT: clear FAILED\n"
@@ -261,9 +430,13 @@ int context_self_test(void)
 
 
     serial_write_string(
-        "CONTEXT: self-test OK\n"
+        "CONTEXT: clear -> OK\n"
     );
 
+
+    serial_write_string(
+        "CONTEXT: self-test OK\n"
+    );
 
     return 0;
 }

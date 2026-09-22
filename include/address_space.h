@@ -23,7 +23,6 @@ typedef struct
  * ============================================================
  */
 
-/* Initializes the kernel address-space descriptor and runs its self-test. */
 int address_space_init(void);
 
 
@@ -49,8 +48,8 @@ int address_space_destroy(
  *
  * This changes CR3.
  *
- * Do not use this casually until the kernel is completely
- * mapped into every address space.
+ * The target address space must contain every mapping required
+ * by the currently executing kernel.
  *
  * ============================================================
  */
@@ -84,6 +83,15 @@ int address_space_map(
 
 int address_space_unmap(
     address_space_t *space,
+    uint64_t virtual_address
+);
+
+
+/*
+ * Share the higher-half PML4 slot containing virtual_address
+ * with all existing process address spaces.
+ */
+int address_space_share_kernel_mapping(
     uint64_t virtual_address
 );
 

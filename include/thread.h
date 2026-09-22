@@ -10,11 +10,11 @@
 
 /*
  * ============================================================
- * Thread configuration
+ * Configuration
  * ============================================================
  */
 
-#define THREAD_MAX 64ULL
+#define THREAD_MAX 256ULL
 
 
 /*
@@ -23,42 +23,128 @@
  * ============================================================
  */
 
-#define THREAD_UNUSED   0ULL
-#define THREAD_READY    1ULL
-#define THREAD_RUNNING  2ULL
-#define THREAD_BLOCKED  3ULL
-#define THREAD_ZOMBIE   4ULL
+typedef enum
+{
+    THREAD_UNUSED = 0,
+    THREAD_READY,
+    THREAD_RUNNING,
+    THREAD_BLOCKED,
+    THREAD_ZOMBIE
+
+} thread_state_t;
 
 
 /*
  * ============================================================
- * Thread structure
+ * Thread
  * ============================================================
- *
- * The saved CPU frame always resides at the top of this thread's kernel
- * stack.  The IRQ epilogue restores it directly and returns with IRETQ.
  */
 
-typedef struct
+typedef struct thread
 {
     /*
-     * Unique thread identifier.
+     * Thread identifier.
      */
+
     uint64_t tid;
 
+
     /*
-     * Thread state.
+     * Scheduler state.
      */
-    uint64_t state;
+
+    thread_state_t state;
+
 
     /*
      * Owning process.
      */
+
     process_t *process;
 
-    kernel_stack_t kernel_stack;
+
+    /*
+     * Saved CPU context.
+     */
+
     cpu_context_t *context;
+
+
+    /*
+     * Entry point.
+     */
+
     void (*entry)(void);
+
+
+    /*
+     * Kernel stack.
+     */
+
+    kernel_stack_t kernel_stack;
+
+
+    /*
+     * ========================================================
+     * Scheduler priority
+     * ========================================================
+     *
+     * 0  = highest
+     * 63 = lowest
+     */
+
+    uint8_t priority;
+
+
+    /*
+     * ========================================================
+     * CPU affinity
+     * ========================================================
+     *
+     * Bit N = thread is allowed to execute on CPU N.
+     *
+     * Examples:
+     *
+     * 0x1 = CPU 0
+     * 0x2 = CPU 1
+     * 0x3 = CPU 0 + CPU 1
+     * 0xF = CPU 0-3
+     *
+     * Phase 4.2 currently uses only CPU 0.
+     */
+
+    uint64_t affinity_mask;
+
+
+    /*
+     * ========================================================
+     * Idle thread flag
+     * ========================================================
+     *
+     * 0 = normal thread
+     * 1 = idle thread
+     */
+
+    uint8_t is_idle;
+
+
+    /*
+     * ========================================================
+     * Intrusive runqueue links
+     * ========================================================
+     */
+
+    struct thread *runqueue_next;
+
+    struct thread *runqueue_prev;
+
+
+    /*
+     * 1 when the thread is currently linked
+     * into a runqueue.
+     */
+
+    uint8_t runqueue_linked;
 
 } thread_t;
 
@@ -72,56 +158,84 @@ typedef struct
 void thread_init(void);
 
 
-/*
- * Create a thread belonging to a process.
- */
 thread_t *thread_create(
     process_t *process
 );
 
 
-/*
- * Destroy a thread.
- */
 int thread_destroy(
     thread_t *thread
 );
 
 
-/*
- * Find thread by TID.
- */
 thread_t *thread_get(
     uint64_t tid
 );
 
 
-/*
- * Return current thread.
- */
 thread_t *thread_current(void);
 
 
-/*
- * Select current thread.
- *
- * This only changes the logical current thread.  Scheduling from an IRQ
- * performs the actual stack/register switch.
- */
 int thread_set_current(
     thread_t *thread
 );
 
 
-/*
- * Clear current thread.
- */
 int thread_clear_current(void);
 
 
 /*
- * Thread Manager self-test.
+ * ============================================================
+ * CPU Affinity
+ * ============================================================
  */
+
+/*
+ * Set the CPU affinity mask.
+ *
+ * Returns:
+ *
+ *  0  = success
+ * -1  = invalid thread/mask
+ */
+
+int thread_set_affinity(
+    thread_t *thread,
+    uint64_t affinity_mask
+);
+
+
+/*
+ * Get the CPU affinity mask.
+ */
+
+uint64_t thread_get_affinity(
+    const thread_t *thread
+);
+
+
+/*
+ * Check whether a thread can execute on a CPU.
+ *
+ * Returns:
+ *
+ *  1 = allowed
+ *  0 = not allowed
+ */
+
+int thread_can_run_on_cpu(
+    const thread_t *thread,
+    uint64_t cpu_id
+);
+
+
+/*
+ * ============================================================
+ * Tests
+ * ============================================================
+ */
+
 int thread_self_test(void);
+
 
 #endif

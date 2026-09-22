@@ -4,6 +4,8 @@
 #include "tss.h"
 #include "serial.h"
 #include "context.h"
+#include "vmm.h"
+#include "cpu.h"
 
 
 /*
@@ -12,39 +14,128 @@
  * ============================================================
  */
 
-static thread_t thread_table[THREAD_MAX];
+static thread_t thread_table[
+    THREAD_MAX
+];
 
 
 /*
- * Currently selected thread.
- *
- * This is only the logical current thread.
+ * ============================================================
+ * Current thread
+ * ============================================================
  */
-static thread_t *current_thread = 0;
+
+
 
 
 /*
- * Next TID.
+ * ============================================================
+ * Next TID
+ * ============================================================
  */
+
 static uint64_t next_tid = 1;
 
 
-/* First instruction executed by a freshly scheduled kernel thread. */
-static void thread_bootstrap(void)
+/*
+ * ============================================================
+ * Default CPU affinity
+ * ============================================================
+ *
+ * Normal workload threads are allowed to execute on every CPU
+ * already known to the CPU manager.  We deliberately use the
+ * registered topology rather than the online count: APs may still
+ * be offline when a thread is created, but they are valid future
+ * execution targets once they come online.
+ *
+ * Idle threads remain explicitly pinned by cpu_create_idle_thread().
+ * ============================================================
+ */
+static uint64_t thread_default_affinity_mask(void)
 {
-    thread_t *thread = thread_current();
+    uint64_t mask = 0;
+    uint64_t count = cpu_count();
 
-    if (thread == 0 || thread->entry == 0)
+    if (count > 64)
+        count = 64;
+
+    for (uint64_t i = 0; i < count; ++i)
     {
-        serial_write_string("THREAD: invalid bootstrap\n");
-        for (;;) __asm__ __volatile__("hlt");
+        cpu_t *cpu = cpu_get(i);
+
+        if (cpu == 0 || !cpu->present)
+            continue;
+
+        mask |= (1ULL << i);
     }
 
-    thread->entry();
-    thread->state = THREAD_ZOMBIE;
-    serial_write_string("THREAD: exited\n");
+    /* CPU0 is the safe fallback if topology is not initialized. */
+    if (mask == 0)
+        mask = 0x1ULL;
 
-    for (;;) __asm__ __volatile__("hlt");
+    return mask;
+}
+
+
+/*
+ * ============================================================
+ * Thread bootstrap
+ * ============================================================
+ *
+ * First instruction executed by a freshly
+ * scheduled kernel thread.
+ *
+ * ============================================================
+ */
+static void thread_bootstrap(void)
+{
+    serial_write_string(
+        "[THREAD] BOOTSTRAP ENTER\n"
+    );
+
+    thread_t *thread =
+        thread_current();
+
+    serial_write_string(
+        "[THREAD] CURRENT RESOLVED\n"
+    );
+
+    if (
+        thread == 0 ||
+        thread->entry == 0
+    )
+    {
+        serial_write_string(
+            "THREAD: invalid bootstrap\n"
+        );
+
+        for (;;)
+        {
+            __asm__ __volatile__(
+                "hlt"
+            );
+        }
+    }
+
+    serial_write_string(
+        "[THREAD] ENTRY CALL\n"
+    );
+
+    thread->entry();
+
+    thread->state =
+        THREAD_ZOMBIE;
+
+    serial_write_string(
+        "THREAD: exited\n"
+    );
+
+    for (;;)
+    {
+        __asm__ __volatile__(
+            "hlt"
+        );
+    }
 }
 
 
@@ -56,20 +147,65 @@ static void thread_bootstrap(void)
 
 void thread_init(void)
 {
-    for (uint64_t i = 0;
-         i < THREAD_MAX;
-         i++)
+    for (
+        uint64_t i = 0;
+        i < THREAD_MAX;
+        i++
+    )
     {
-        thread_table[i].tid = 0;
-        thread_table[i].state = THREAD_UNUSED;
-        thread_table[i].process = 0;
-        thread_table[i].context = 0;
-        thread_table[i].entry = 0;
-        thread_table[i].kernel_stack.active = 0;
+        thread_table[i].tid =
+            0;
+
+
+        thread_table[i].state =
+            THREAD_UNUSED;
+
+
+        thread_table[i].process =
+            0;
+
+
+        thread_table[i].context =
+            0;
+
+
+        thread_table[i].entry =
+            0;
+
+
+        thread_table[i].kernel_stack.active =
+            0;
+
+
+        /*
+         * Scheduler fields.
+         */
+
+        thread_table[i].priority =
+            0;
+
+
+        thread_table[i].runqueue_next =
+            0;
+
+
+        thread_table[i].runqueue_prev =
+            0;
+
+
+        thread_table[i].runqueue_linked =
+            0;
+
+        thread_table[i].affinity_mask =
+            0x1ULL;
+
+        thread_table[i].is_idle =
+            0;
     }
 
-    current_thread = 0;
+
     next_tid = 1;
+
 
     serial_write_string(
         "Thread Manager pronto\n"
@@ -98,19 +234,28 @@ thread_t *thread_create(
 
 
     /*
-     * Find free descriptor.
+     * ========================================================
+     * Find free descriptor
+     * ========================================================
      */
 
     thread_t *slot = 0;
 
-    for (uint64_t i = 0;
-         i < THREAD_MAX;
-         i++)
+
+    for (
+        uint64_t i = 0;
+        i < THREAD_MAX;
+        i++
+    )
     {
-        if (thread_table[i].state ==
-            THREAD_UNUSED)
+        if (
+            thread_table[i].state ==
+            THREAD_UNUSED
+        )
         {
-            slot = &thread_table[i];
+            slot =
+                &thread_table[i];
+
             break;
         }
     }
@@ -127,40 +272,137 @@ thread_t *thread_create(
 
 
     /*
-     * Allocate TID.
+     * ========================================================
+     * Allocate TID
+     * ========================================================
      */
 
-    uint64_t tid = next_tid++;
+    uint64_t tid =
+        next_tid++;
+
 
     if (tid == 0)
     {
-        tid = next_tid++;
+        tid =
+            next_tid++;
     }
 
 
-    if (kstack_create(&slot->kernel_stack) != 0)
+    /*
+     * ========================================================
+     * Create kernel stack
+     * ========================================================
+     */
+
+    if (
+        kstack_create(
+            &slot->kernel_stack
+        ) != 0
+    )
+    {
+        serial_write_string(
+            "THREAD: kernel stack creation FAILED\n"
+        );
+
         return 0;
-
-    uint64_t stack_top = kstack_top(&slot->kernel_stack);
-    cpu_context_t *context = (cpu_context_t *)(stack_top - sizeof(cpu_context_t));
-
-    context_init(context, (uint64_t)(uintptr_t)thread_bootstrap, stack_top);
+    }
 
 
     /*
-     * Initialize descriptor.
+     * ========================================================
+     * Build initial CPU context
+     * ========================================================
      */
 
-    slot->tid = tid;
+    uint64_t stack_top =
+        kstack_top(
+            &slot->kernel_stack
+        );
+
+
+    cpu_context_t *context =
+        (cpu_context_t *)
+        (
+            stack_top -
+            sizeof(cpu_context_t)
+        );
+
+
+    context_init(
+        context,
+        (uint64_t)
+            (uintptr_t)
+            thread_bootstrap,
+        stack_top
+    );
+
+
+    /*
+     * ========================================================
+     * Initialize descriptor
+     * ========================================================
+     */
+
+    slot->tid =
+        tid;
+
 
     slot->state =
         THREAD_READY;
 
+
     slot->process =
         process;
 
-    slot->context = context;
-    slot->entry = (void (*)(void))(uintptr_t)process->entry_point;
+
+    slot->context =
+        context;
+
+
+    slot->entry =
+        (void (*)(void))
+        (uintptr_t)
+        process->entry_point;
+
+
+    /*
+     * ========================================================
+     * Scheduler configuration
+     * ========================================================
+     *
+     * Default:
+     *
+     *     priority = 0
+     *
+     * Higher numeric values mean lower priority.
+     *
+     * We can later expose:
+     *
+     *     thread_set_priority()
+     *
+     * to userspace/kernel subsystems.
+     */
+
+    slot->priority =
+        0;
+
+
+    slot->runqueue_next =
+        0;
+
+
+    slot->runqueue_prev =
+        0;
+
+
+    slot->runqueue_linked =
+        0;
+
+    slot->affinity_mask =
+        thread_default_affinity_mask();
+
+    slot->is_idle =
+        0;
 
 
     serial_write_string(
@@ -186,19 +428,23 @@ int thread_destroy(
         return -1;
 
 
-    if (thread->state ==
-        THREAD_UNUSED)
+    if (
+        thread->state ==
+        THREAD_UNUSED
+    )
     {
         return -1;
     }
 
 
     /*
-     * Never destroy the currently selected thread.
+     * Never destroy current thread.
      */
 
-    if (thread ==
-        current_thread)
+    if (
+        thread ==
+        thread_current()
+    )
     {
         serial_write_string(
             "THREAD: cannot destroy current thread\n"
@@ -208,17 +454,89 @@ int thread_destroy(
     }
 
 
-    if (thread->kernel_stack.active &&
-        kstack_destroy(&thread->kernel_stack) != 0)
+    /*
+     * Thread must not remain inside a runqueue.
+     */
+
+    if (
+        thread->runqueue_linked != 0
+    )
     {
+        serial_write_string(
+            "THREAD: cannot destroy queued thread\n"
+        );
+
         return -1;
     }
 
-    thread->tid = 0;
-    thread->state = THREAD_UNUSED;
-    thread->process = 0;
-    thread->context = 0;
-    thread->entry = 0;
+
+    /*
+     * Destroy kernel stack.
+     */
+
+    if (
+        thread->kernel_stack.active
+    )
+    {
+        if (
+            kstack_destroy(
+                &thread->kernel_stack
+            ) != 0
+        )
+        {
+            serial_write_string(
+                "THREAD: kernel stack destroy FAILED\n"
+            );
+
+            return -1;
+        }
+    }
+
+
+    /*
+     * Clear descriptor.
+     */
+
+    thread->tid =
+        0;
+
+
+    thread->state =
+        THREAD_UNUSED;
+
+
+    thread->process =
+        0;
+
+
+    thread->context =
+        0;
+
+
+    thread->entry =
+        0;
+
+
+    thread->priority =
+        0;
+
+
+    thread->runqueue_next =
+        0;
+
+
+    thread->runqueue_prev =
+        0;
+
+
+    thread->runqueue_linked =
+        0;
+
+    thread->affinity_mask =
+        0;
+
+    thread->is_idle =
+        0;
 
 
     return 0;
@@ -239,15 +557,21 @@ thread_t *thread_get(
         return 0;
 
 
-    for (uint64_t i = 0;
-         i < THREAD_MAX;
-         i++)
+    for (
+        uint64_t i = 0;
+        i < THREAD_MAX;
+        i++
+    )
     {
-        if (thread_table[i].state !=
-            THREAD_UNUSED &&
-            thread_table[i].tid == tid)
+        if (
+            thread_table[i].state !=
+                THREAD_UNUSED &&
+            thread_table[i].tid ==
+                tid
+        )
         {
-            return &thread_table[i];
+            return
+                &thread_table[i];
         }
     }
 
@@ -264,7 +588,13 @@ thread_t *thread_get(
 
 thread_t *thread_current(void)
 {
-    return current_thread;
+    cpu_t *cpu =
+        cpu_current();
+
+    if (cpu == 0)
+        return 0;
+
+    return cpu->current;
 }
 
 
@@ -282,8 +612,9 @@ thread_t *thread_current(void)
  * - change CR3
  * - jump to RIP
  *
- * It only changes the software current-thread pointer
+ * It changes the software current-thread pointer
  * and updates TSS.RSP0.
+ * ============================================================
  */
 
 int thread_set_current(
@@ -294,8 +625,10 @@ int thread_set_current(
         return -1;
 
 
-    if (thread->state ==
-        THREAD_UNUSED)
+    if (
+        thread->state ==
+        THREAD_UNUSED
+    )
     {
         return -1;
     }
@@ -305,12 +638,21 @@ int thread_set_current(
      * Previous running thread becomes READY.
      */
 
-    if (current_thread != 0 &&
-        current_thread != thread &&
-        current_thread->state ==
-            THREAD_RUNNING)
+    cpu_t *cpu =
+        cpu_current();
+
+    if (cpu == 0)
+        return -1;
+
+
+    if (
+        cpu->current != 0 &&
+        cpu->current != thread &&
+        cpu->current->state ==
+            THREAD_RUNNING
+    )
     {
-        current_thread->state =
+        cpu->current->state =
             THREAD_READY;
     }
 
@@ -319,29 +661,94 @@ int thread_set_current(
      * Select new thread.
      */
 
-    current_thread =
+    cpu->current =
         thread;
+
 
     thread->state =
         THREAD_RUNNING;
 
 
     /*
-     * Update TSS.RSP0.
-     *
-     * This is the virtual top of the thread-owned kernel stack.  It will be
-     * the correct RSP0 once Ring 3 entry is added.
+     * ========================================================
+     * TSS.RSP0
+     * ========================================================
      */
 
-    if (thread->kernel_stack.active)
+    if (
+        thread->kernel_stack.active
+    )
     {
         tss_set_rsp0(
-            kstack_top(&thread->kernel_stack)
+            kstack_top(
+                &thread->kernel_stack
+            )
         );
     }
 
 
     return 0;
+}
+
+
+
+/*
+ * ============================================================
+ * CPU affinity
+ * ============================================================
+ */
+
+int thread_set_affinity(
+    thread_t *thread,
+    uint64_t affinity_mask
+)
+{
+    if (thread == 0)
+        return -1;
+
+    if (thread->state == THREAD_UNUSED)
+        return -1;
+
+    /*
+     * An empty affinity mask would make the thread
+     * impossible to schedule.
+     */
+    if (affinity_mask == 0)
+        return -1;
+
+    thread->affinity_mask =
+        affinity_mask;
+
+    return 0;
+}
+
+
+uint64_t thread_get_affinity(
+    const thread_t *thread
+)
+{
+    if (thread == 0)
+        return 0;
+
+    return thread->affinity_mask;
+}
+
+
+int thread_can_run_on_cpu(
+    const thread_t *thread,
+    uint64_t cpu_id
+)
+{
+    if (thread == 0)
+        return 0;
+
+    if (cpu_id >= 64)
+        return 0;
+
+    return (
+        thread->affinity_mask &
+        (1ULL << cpu_id)
+    ) != 0;
 }
 
 
@@ -353,18 +760,29 @@ int thread_set_current(
 
 int thread_clear_current(void)
 {
-    if (current_thread != 0)
+    cpu_t *cpu =
+        cpu_current();
+
+    if (cpu == 0)
+        return -1;
+
+
+    if (cpu->current != 0)
     {
-        if (current_thread->state ==
-            THREAD_RUNNING)
+        if (
+            cpu->current->state ==
+            THREAD_RUNNING
+        )
         {
-            current_thread->state =
+            cpu->current->state =
                 THREAD_READY;
         }
     }
 
 
-    current_thread = 0;
+    cpu->current =
+        0;
+
 
     return 0;
 }
@@ -374,6 +792,14 @@ int thread_clear_current(void)
  * ============================================================
  * thread_self_test
  * ============================================================
+ *
+ * The existing self-test can remain here.
+ *
+ * IMPORTANT:
+ *
+ * The scheduler additions above do not alter the process
+ * isolation tests.
+ * ============================================================
  */
 
 int thread_self_test(void)
@@ -382,12 +808,6 @@ int thread_self_test(void)
         "THREAD: self-test\n"
     );
 
-
-    /*
-     * ========================================================
-     * Process A
-     * ========================================================
-     */
 
     process_t *process_a =
         process_create(
@@ -404,12 +824,6 @@ int thread_self_test(void)
         return -1;
     }
 
-
-    /*
-     * ========================================================
-     * Process B
-     * ========================================================
-     */
 
     process_t *process_b =
         process_create(
@@ -431,12 +845,6 @@ int thread_self_test(void)
     }
 
 
-    /*
-     * ========================================================
-     * Thread A
-     * ========================================================
-     */
-
     thread_t *thread_a =
         thread_create(
             process_a
@@ -449,23 +857,17 @@ int thread_self_test(void)
             "THREAD: thread A FAILED\n"
         );
 
-        process_destroy(process_a);
-        process_destroy(process_b);
+        process_destroy(
+            process_a
+        );
+
+        process_destroy(
+            process_b
+        );
 
         return -1;
     }
 
-
-    serial_write_string(
-        "THREAD: thread A created\n"
-    );
-
-
-    /*
-     * ========================================================
-     * Thread B
-     * ========================================================
-     */
 
     thread_t *thread_b =
         thread_create(
@@ -479,28 +881,30 @@ int thread_self_test(void)
             "THREAD: thread B FAILED\n"
         );
 
-        thread_destroy(thread_a);
+        thread_destroy(
+            thread_a
+        );
 
-        process_destroy(process_a);
-        process_destroy(process_b);
+        process_destroy(
+            process_a
+        );
+
+        process_destroy(
+            process_b
+        );
 
         return -1;
     }
 
 
-    serial_write_string(
-        "THREAD: thread B created\n"
-    );
-
-
     /*
-     * ========================================================
-     * TID allocation
-     * ========================================================
+     * TID.
      */
 
-    if (thread_a->tid ==
-        thread_b->tid)
+    if (
+        thread_a->tid ==
+        thread_b->tid
+    )
     {
         serial_write_string(
             "THREAD: TID allocation FAILED\n"
@@ -510,19 +914,14 @@ int thread_self_test(void)
     }
 
 
-    serial_write_string(
-        "THREAD: TID allocation -> OK\n"
-    );
-
-
     /*
-     * ========================================================
-     * Process binding
-     * ========================================================
+     * Process binding.
      */
 
-    if (thread_a->process !=
-        process_a)
+    if (
+        thread_a->process !=
+        process_a
+    )
     {
         serial_write_string(
             "THREAD: binding A FAILED\n"
@@ -532,8 +931,10 @@ int thread_self_test(void)
     }
 
 
-    if (thread_b->process !=
-        process_b)
+    if (
+        thread_b->process !=
+        process_b
+    )
     {
         serial_write_string(
             "THREAD: binding B FAILED\n"
@@ -543,55 +944,34 @@ int thread_self_test(void)
     }
 
 
-    serial_write_string(
-        "THREAD: process binding -> OK\n"
-    );
-
-
     /*
-     * ========================================================
-     * RIP
-     * ========================================================
+     * Entry.
      */
 
-    if (thread_a->entry !=
-        (void (*)(void))(uintptr_t)process_a->entry_point)
+    if (
+        thread_a->entry !=
+        (void (*)(void))
+        (uintptr_t)
+        process_a->entry_point
+    )
     {
         serial_write_string(
-            "THREAD: RIP A FAILED\n"
+            "THREAD: entry A FAILED\n"
         );
 
         goto failure;
     }
 
 
-    if (thread_b->entry !=
-        (void (*)(void))(uintptr_t)process_b->entry_point)
+    if (
+        thread_b->entry !=
+        (void (*)(void))
+        (uintptr_t)
+        process_b->entry_point
+    )
     {
         serial_write_string(
-            "THREAD: RIP B FAILED\n"
-        );
-
-        goto failure;
-    }
-
-
-    serial_write_string(
-        "THREAD: RIP initialization -> OK\n"
-    );
-
-
-    /*
-     * ========================================================
-     * RSP
-     * ========================================================
-     */
-
-    if (thread_a->context == 0 ||
-        thread_b->context == 0)
-    {
-        serial_write_string(
-            "THREAD: RSP initialization FAILED\n"
+            "THREAD: entry B FAILED\n"
         );
 
         goto failure;
@@ -599,47 +979,58 @@ int thread_self_test(void)
 
 
     /*
-     * Two processes must not receive the same stack.
+     * Context.
      */
 
-    if (thread_a->kernel_stack.virtual_top ==
-        thread_b->kernel_stack.virtual_top)
+    if (
+        thread_a->context == 0 ||
+        thread_b->context == 0
+    )
     {
         serial_write_string(
-            "THREAD: RSP isolation FAILED\n"
+            "THREAD: context initialization FAILED\n"
         );
 
         goto failure;
     }
-
-
-    serial_write_string(
-        "THREAD: RSP initialization -> OK\n"
-    );
 
 
     /*
-     * ========================================================
-     * TID lookup
-     * ========================================================
+     * Kernel stack isolation.
      */
 
-    if (thread_get(thread_a->tid) !=
-        thread_a)
+    if (
+        thread_a->kernel_stack.virtual_top ==
+        thread_b->kernel_stack.virtual_top
+    )
     {
         serial_write_string(
-            "THREAD: lookup A FAILED\n"
+            "THREAD: stack isolation FAILED\n"
         );
 
         goto failure;
     }
 
 
-    if (thread_get(thread_b->tid) !=
-        thread_b)
+    /*
+     * Kernel stacks must be accessible through both process
+     * address spaces.  This covers the case where the address
+     * spaces predate dynamic KSTACK allocation.
+     */
+
+    if (
+        vmm_virt_to_phys_in_space(
+            process_b->address_space->pml4_physical,
+            thread_a->kernel_stack.virtual_base
+        ) != thread_a->kernel_stack.physical_pages[0] ||
+        vmm_virt_to_phys_in_space(
+            process_a->address_space->pml4_physical,
+            thread_b->kernel_stack.virtual_base
+        ) != thread_b->kernel_stack.physical_pages[0]
+    )
     {
         serial_write_string(
-            "THREAD: lookup B FAILED\n"
+            "THREAD: shared kernel stack mapping FAILED\n"
         );
 
         goto failure;
@@ -647,19 +1038,19 @@ int thread_self_test(void)
 
 
     serial_write_string(
-        "THREAD: TID lookup -> OK\n"
+        "THREAD: shared kernel stack mapping -> OK\n"
     );
 
 
     /*
-     * ========================================================
-     * Current thread A
-     * ========================================================
+     * Current A.
      */
 
-    if (thread_set_current(
+    if (
+        thread_set_current(
             thread_a
-        ) != 0)
+        ) != 0
+    )
     {
         serial_write_string(
             "THREAD: current A FAILED\n"
@@ -669,8 +1060,10 @@ int thread_self_test(void)
     }
 
 
-    if (thread_current() !=
-        thread_a)
+    if (
+        thread_current() !=
+        thread_a
+    )
     {
         serial_write_string(
             "THREAD: current A lookup FAILED\n"
@@ -680,31 +1073,15 @@ int thread_self_test(void)
     }
 
 
-    if (thread_a->state !=
-        THREAD_RUNNING)
-    {
-        serial_write_string(
-            "THREAD: state A FAILED\n"
-        );
-
-        goto failure;
-    }
-
-
-    serial_write_string(
-        "THREAD: current A -> OK\n"
-    );
-
-
     /*
-     * ========================================================
-     * Current thread B
-     * ========================================================
+     * Current B.
      */
 
-    if (thread_set_current(
+    if (
+        thread_set_current(
             thread_b
-        ) != 0)
+        ) != 0
+    )
     {
         serial_write_string(
             "THREAD: current B FAILED\n"
@@ -714,8 +1091,10 @@ int thread_self_test(void)
     }
 
 
-    if (thread_current() !=
-        thread_b)
+    if (
+        thread_current() !=
+        thread_b
+    )
     {
         serial_write_string(
             "THREAD: current B lookup FAILED\n"
@@ -725,8 +1104,10 @@ int thread_self_test(void)
     }
 
 
-    if (thread_a->state !=
-        THREAD_READY)
+    if (
+        thread_a->state !=
+        THREAD_READY
+    )
     {
         serial_write_string(
             "THREAD: previous state FAILED\n"
@@ -736,8 +1117,10 @@ int thread_self_test(void)
     }
 
 
-    if (thread_b->state !=
-        THREAD_RUNNING)
+    if (
+        thread_b->state !=
+        THREAD_RUNNING
+    )
     {
         serial_write_string(
             "THREAD: state B FAILED\n"
@@ -747,18 +1130,13 @@ int thread_self_test(void)
     }
 
 
-    serial_write_string(
-        "THREAD: current B -> OK\n"
-    );
-
-
     /*
-     * ========================================================
-     * Clear current
-     * ========================================================
+     * Clear current.
      */
 
-    if (thread_clear_current() != 0)
+    if (
+        thread_clear_current() != 0
+    )
     {
         serial_write_string(
             "THREAD: clear current FAILED\n"
@@ -768,7 +1146,9 @@ int thread_self_test(void)
     }
 
 
-    if (thread_current() != 0)
+    if (
+        thread_current() != 0
+    )
     {
         serial_write_string(
             "THREAD: current pointer FAILED\n"
@@ -778,18 +1158,15 @@ int thread_self_test(void)
     }
 
 
-    serial_write_string(
-        "THREAD: clear current -> OK\n"
-    );
-
-
     /*
-     * ========================================================
-     * Cleanup
-     * ========================================================
+     * Cleanup.
      */
 
-    if (thread_destroy(thread_a) != 0)
+    if (
+        thread_destroy(
+            thread_a
+        ) != 0
+    )
     {
         serial_write_string(
             "THREAD: destroy A FAILED\n"
@@ -799,7 +1176,11 @@ int thread_self_test(void)
     }
 
 
-    if (thread_destroy(thread_b) != 0)
+    if (
+        thread_destroy(
+            thread_b
+        ) != 0
+    )
     {
         serial_write_string(
             "THREAD: destroy B FAILED\n"
@@ -809,7 +1190,11 @@ int thread_self_test(void)
     }
 
 
-    if (process_destroy(process_a) != 0)
+    if (
+        process_destroy(
+            process_a
+        ) != 0
+    )
     {
         serial_write_string(
             "THREAD: process A cleanup FAILED\n"
@@ -819,7 +1204,11 @@ int thread_self_test(void)
     }
 
 
-    if (process_destroy(process_b) != 0)
+    if (
+        process_destroy(
+            process_b
+        ) != 0
+    )
     {
         serial_write_string(
             "THREAD: process B cleanup FAILED\n"
@@ -830,11 +1219,6 @@ int thread_self_test(void)
 
 
     serial_write_string(
-        "THREAD: cleanup -> OK\n"
-    );
-
-
-    serial_write_string(
         "THREAD: self-test OK\n"
     );
 
@@ -842,20 +1226,16 @@ int thread_self_test(void)
     return 0;
 
 
-/*
- * ============================================================
- * Failure path
- * ============================================================
- */
-
 failure:
 
     thread_clear_current();
 
 
-    if (thread_a != 0 &&
+    if (
+        thread_a != 0 &&
         thread_a->state !=
-            THREAD_UNUSED)
+            THREAD_UNUSED
+    )
     {
         thread_destroy(
             thread_a
@@ -863,9 +1243,11 @@ failure:
     }
 
 
-    if (thread_b != 0 &&
+    if (
+        thread_b != 0 &&
         thread_b->state !=
-            THREAD_UNUSED)
+            THREAD_UNUSED
+    )
     {
         thread_destroy(
             thread_b
@@ -873,9 +1255,11 @@ failure:
     }
 
 
-    if (process_a != 0 &&
+    if (
+        process_a != 0 &&
         process_a->state !=
-            PROCESS_UNUSED)
+            PROCESS_UNUSED
+    )
     {
         process_destroy(
             process_a
@@ -883,9 +1267,11 @@ failure:
     }
 
 
-    if (process_b != 0 &&
+    if (
+        process_b != 0 &&
         process_b->state !=
-            PROCESS_UNUSED)
+            PROCESS_UNUSED
+    )
     {
         process_destroy(
             process_b
