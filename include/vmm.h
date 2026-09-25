@@ -155,4 +155,9 @@ uint64_t vmm_get_page_flags_in_space(
     uint64_t virtual_address
 );
 
+int is_canonical_address(
+    uint64_t address
+);
+
 #endif
+

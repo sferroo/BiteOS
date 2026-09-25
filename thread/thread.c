@@ -679,7 +679,8 @@ int thread_set_current(
         thread->kernel_stack.active
     )
     {
-        tss_set_rsp0(
+        tss_set_rsp0_cpu(
+            cpu->id,
             kstack_top(
                 &thread->kernel_stack
             )
@@ -1128,6 +1129,123 @@ int thread_self_test(void)
 
         goto failure;
     }
+
+
+    /*
+     * CPU affinity.
+     *
+     * Verify valid masks, getter/setter behavior,
+     * CPU permission checks, and invalid inputs.
+     */
+
+    if (
+        thread_set_affinity(
+            thread_a,
+            0x1ULL
+        ) != 0
+    )
+    {
+        serial_write_string(
+            "THREAD: affinity CPU0 set FAILED\n"
+        );
+
+        goto failure;
+    }
+
+    if (
+        thread_get_affinity(
+            thread_a
+        ) != 0x1ULL
+    )
+    {
+        serial_write_string(
+            "THREAD: affinity CPU0 get FAILED\n"
+        );
+
+        goto failure;
+    }
+
+    if (
+        !thread_can_run_on_cpu(
+            thread_a,
+            0
+        ) ||
+        thread_can_run_on_cpu(
+            thread_a,
+            1
+        )
+    )
+    {
+        serial_write_string(
+            "THREAD: affinity CPU permission FAILED\n"
+        );
+
+        goto failure;
+    }
+
+    if (
+        thread_can_run_on_cpu(
+            thread_a,
+            64
+        )
+    )
+    {
+        serial_write_string(
+            "THREAD: affinity invalid CPU FAILED\n"
+        );
+
+        goto failure;
+    }
+
+    if (
+        thread_set_affinity(
+            thread_a,
+            0
+        ) == 0
+    )
+    {
+        serial_write_string(
+            "THREAD: affinity zero mask FAILED\n"
+        );
+
+        goto failure;
+    }
+
+    if (
+        thread_set_affinity(
+            thread_b,
+            0xFULL
+        ) != 0 ||
+        thread_get_affinity(
+            thread_b
+        ) != 0xFULL
+    )
+    {
+        serial_write_string(
+            "THREAD: affinity multi-CPU FAILED\n"
+        );
+
+        goto failure;
+    }
+
+    if (
+        !thread_can_run_on_cpu(thread_b, 0) ||
+        !thread_can_run_on_cpu(thread_b, 1) ||
+        !thread_can_run_on_cpu(thread_b, 2) ||
+        !thread_can_run_on_cpu(thread_b, 3) ||
+        thread_can_run_on_cpu(thread_b, 64)
+    )
+    {
+        serial_write_string(
+            "THREAD: affinity multi-CPU permission FAILED\n"
+        );
+
+        goto failure;
+    }
+
+    serial_write_string(
+        "THREAD: CPU affinity -> OK\n"
+    );
 
 
     /*

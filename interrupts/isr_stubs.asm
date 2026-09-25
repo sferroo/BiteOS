@@ -331,7 +331,55 @@ lapic_timer_common_stub:
 
 
 ; ============================================================
+; BiteOS Syscall Stub (Vector 128 / 0x80)
+; ============================================================
+
+extern syscall_handler
+global isr128
+
+isr128:
+    push qword 0
+    push qword 128
+    jmp syscall_common_stub
+
+syscall_common_stub:
+    PUSHALL
+    cld
+
+    ; RDI = cpu_context_t *
+    mov rdi, rsp
+
+    ; Preserve original frame.
+    mov r12, rsp
+
+    ; Align stack for SysV AMD64.
+    and rsp, -16
+    call syscall_handler
+
+    ; RAX = target context, RDX = target CR3
+    ; Zero RAX indicates current thread continues.
+    test rax, rax
+    jz .syscall_resume_current
+
+    ; Context switch requested (e.g. caller blocked in IPC)
+    ; RDI = target context, RDX = target CR3
+    mov rdi, rax
+    jmp context_switch_from_irq
+
+.syscall_resume_current:
+    ; Restore original frame.
+    mov rsp, r12
+
+    POPALL
+
+    ; Remove vector + error_code.
+    add rsp, 16
+    iretq
+
+
+; ============================================================
 ; GNU stack metadata
 ; ============================================================
 
 section .note.GNU-stack noalloc noexec nowrite progbits
+

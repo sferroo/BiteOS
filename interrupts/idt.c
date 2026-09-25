@@ -1,5 +1,6 @@
 #include "idt.h"
 #include "tss.h"
+#include "syscall.h"
 
 #include <stdint.h>
 
@@ -51,8 +52,9 @@ extern void idt_flush(
  * ============================================================
  */
 
-#define KERNEL_CODE_SELECTOR 0x08
-#define GATE_PRESENT_INT64   0x8E
+#define KERNEL_CODE_SELECTOR    0x08
+#define GATE_PRESENT_INT64      0x8E
+#define GATE_PRESENT_INT64_USER 0xEE
 
 
 /*
@@ -126,6 +128,12 @@ extern void irq15();
  */
 
 extern void lapic_timer_irq();
+
+/*
+ * Syscall handler (Vector 0x80)
+ */
+extern void isr128(void);
+
 
 
 /*
@@ -337,6 +345,23 @@ int idt_init_cpu(
         0,
         GATE_PRESENT_INT64
     );
+
+
+    /*
+     * ========================================================
+     * Syscall Gate (Vector 0x80 / 128) - Callable from Ring 3
+     * ========================================================
+     */
+
+    idt_set_gate(
+        idt,
+        SYSCALL_VECTOR,
+        (uint64_t)isr128,
+        KERNEL_CODE_SELECTOR,
+        0,
+        GATE_PRESENT_INT64_USER
+    );
+
 
 
     /*

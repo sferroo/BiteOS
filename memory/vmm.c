@@ -70,7 +70,7 @@ static void invalidate_page(uint64_t virtual_address)
  * ============================================================
  */
 
-static int is_canonical_address(uint64_t address)
+int is_canonical_address(uint64_t address)
 {
     uint64_t upper = address >> 48;
 

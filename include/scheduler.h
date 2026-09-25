@@ -129,6 +129,25 @@ int scheduler_remove_thread(
 
 /**
  * ============================================================
+ * Thread migration
+ * ============================================================
+ */
+
+/**
+ * Migrate a READY thread between two CPU runqueues.
+ *
+ * The source and destination locks are acquired in CPU-ID order.
+ * If destination insertion fails, the source insertion is rolled back.
+ */
+int scheduler_migrate_thread(
+    thread_t *thread,
+    uint32_t from_cpu_id,
+    uint32_t to_cpu_id
+);
+
+
+/**
+ * ============================================================
  * Current / next
  * ============================================================
  */
@@ -206,6 +225,20 @@ scheduler_switch_t scheduler_tick(
  *     -1 = failure
  */
 int scheduler_block_current(void);
+
+
+/**
+ * ============================================================
+ * Voluntary context switch / reschedule next
+ * ============================================================
+ *
+ * Selects the next runnable thread (or idle fallback), updates
+ * thread_set_current(), and returns the switch descriptor:
+ *
+ *     RAX = target context
+ *     RDX = target CR3
+ */
+scheduler_switch_t scheduler_schedule_next(void);
 
 
 /**

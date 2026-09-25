@@ -87,6 +87,26 @@ void serial_write_string(const char *str)
     );
 }
 
+void serial_write_buffer(const char *buf, uint64_t len)
+{
+    if (buf == 0 || len == 0)
+        return;
+
+    uint64_t flags =
+        spin_lock_irqsave(&serial_lock);
+
+    for (uint64_t i = 0; i < len; i++)
+    {
+        serial_write_char_unlocked(buf[i]);
+    }
+
+    spin_unlock_irqrestore(
+        &serial_lock,
+        flags
+    );
+}
+
+
 /*
  * ============================================================
  * SERIAL LOCKED WRITER

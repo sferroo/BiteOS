@@ -10,6 +10,8 @@
 #include "spinlock.h"
 #include "smp.h"
 
+extern volatile uint8_t scheduler_integrated_started;
+
 
 /**
  * ============================================================
@@ -60,9 +62,34 @@ static void scheduler_debug_u64(
     uint64_t value
 )
 {
-    serial_write_u64_locked(value);
-}
+    char buffer[21];
+    uint64_t i =
+        sizeof(buffer) - 1;
+    buffer[i] = '\0';
 
+    if (value == 0)
+    {
+        serial_write_string(
+            "0"
+        );
+        return;
+    }
+
+    while (value != 0 &&
+           i > 0)
+    {
+        buffer[--i] =
+            (char)(
+                '0' +
+                (value % 10)
+            );
+        value /= 10;
+    }
+
+    serial_write_string(
+        &buffer[i]
+    );
+}
 
 
 /**
@@ -76,22 +103,39 @@ static void scheduler_debug_thread(
     const thread_t *thread
 )
 {
-    serial_write_string_locked(prefix);
+    serial_write_string(
+        prefix
+    );
 
     if (thread == 0)
     {
-        serial_write_string_locked("NULL");
+        serial_write_string(
+            "NULL"
+        );
         return;
     }
 
-    serial_write_string_locked("TID=");
-    scheduler_debug_u64(thread->tid);
-    serial_write_string_locked(" state=");
-    scheduler_debug_u64((uint64_t)thread->state);
-    serial_write_string_locked(" priority=");
-    scheduler_debug_u64((uint64_t)thread->priority);
-}
+    serial_write_string(
+        "TID="
+    );
+    scheduler_debug_u64(
+        thread->tid
+    );
 
+    serial_write_string(
+        " state="
+    );
+    scheduler_debug_u64(
+        (uint64_t)thread->state
+    );
+
+    serial_write_string(
+        " priority="
+    );
+    scheduler_debug_u64(
+        (uint64_t)thread->priority
+    );
+}
 
 
 /**
@@ -104,9 +148,30 @@ static void scheduler_debug_hex64(
     uint64_t value
 )
 {
-    serial_write_hex64_locked(value);
-}
+    static const char digits[] =
+        "0123456789ABCDEF";
+    char buffer[19];
+    buffer[0] = '0';
+    buffer[1] = 'x';
 
+    for (uint64_t i = 0;
+         i < 16;
+         i++)
+    {
+        uint64_t shift =
+            (15ULL - i) * 4ULL;
+        buffer[i + 2] =
+            digits[
+                (value >> shift) & 0xFULL
+            ];
+    }
+
+    buffer[18] = '\0';
+
+    serial_write_string(
+        buffer
+    );
+}
 
 
 /**
@@ -153,34 +218,78 @@ static void scheduler_debug_context_switch(
     if (next == 0)
         return;
 
-    uint64_t flags = serial_lock_begin();
-
-    serial_write_string_locked("[SCHED] old RSP = ");
-    scheduler_debug_hex64((uint64_t)(uintptr_t)current_frame);
-    serial_write_string_locked(" new RSP = ");
-    scheduler_debug_hex64((uint64_t)(uintptr_t)next->context);
-    serial_write_string_locked(" target KSTACK=[");
-    scheduler_debug_hex64(next->kernel_stack.virtual_base);
-    serial_write_string_locked(",");
-    scheduler_debug_hex64(next->kernel_stack.virtual_top);
-    serial_write_string_locked("]\n");
-
-    if (current != 0 && !scheduler_context_in_stack(current_frame, &current->kernel_stack))
+    cpu_t *cpu = cpu_current();
+    if (cpu != 0 && (cpu->scheduler_ticks <= 5 || (cpu->scheduler_ticks % 200) == 0))
     {
-        serial_lock_end(flags);
-        scheduler_panic("Current IRQ frame outside kernel stack");
+        serial_write_string(
+            "[SCHED] old RSP = "
+        );
+        scheduler_debug_hex64(
+            (uint64_t)(uintptr_t)current_frame
+        );
+
+        serial_write_string(
+            " new RSP = "
+        );
+        scheduler_debug_hex64(
+            (uint64_t)(uintptr_t)next->context
+        );
+
+        serial_write_string(
+            " target KSTACK=["
+        );
+        scheduler_debug_hex64(
+            next->kernel_stack.virtual_base
+        );
+
+        serial_write_string(
+            ","
+        );
+        scheduler_debug_hex64(
+            next->kernel_stack.virtual_top
+        );
+
+        serial_write_string(
+            "]\n"
+        );
     }
 
-    if (!scheduler_context_in_stack(next->context, &next->kernel_stack))
+    /**
+     * Validate current IRQ frame.
+     */
+
+    if (current != 0 &&
+        !scheduler_context_in_stack(
+            current_frame,
+            &current->kernel_stack
+        ))
     {
-        serial_lock_end(flags);
-        scheduler_panic("Target context outside kernel stack");
+        scheduler_panic(
+            "Current IRQ frame outside kernel stack"
+        );
     }
 
-    serial_write_string_locked("[SCHED] KSTACK CHECK -> OK\n");
-    serial_lock_end(flags);
+    /**
+     * Validate target context.
+     */
+
+    if (!scheduler_context_in_stack(
+            next->context,
+            &next->kernel_stack
+        ))
+    {
+        scheduler_panic(
+            "Target context outside kernel stack"
+        );
+    }
+
+    if (cpu != 0 && (cpu->scheduler_ticks <= 5 || (cpu->scheduler_ticks % 200) == 0))
+    {
+        serial_write_string(
+            "[SCHED] KSTACK CHECK -> OK\n"
+        );
+    }
 }
-
 
 
 /**
@@ -263,32 +372,61 @@ static void scheduler_verify_current_cr3(
         : "memory"
     );
 
+    /**
+     * Physical PML4 address.
+     */
+
     uint64_t expected_cr3 =
         space->pml4_physical &
         0x000FFFFFFFFFF000ULL;
 
-    uint64_t serial_flags = serial_lock_begin();
+    cpu_t *cpu = cpu_current();
+    if (cpu != 0 && (cpu->scheduler_ticks <= 5 || (cpu->scheduler_ticks % 200) == 0))
+    {
+        serial_write_string(
+            "[CR3] TID="
+        );
+        scheduler_debug_u64(
+            thread->tid
+        );
 
-    serial_write_string_locked("[CR3] TID=");
-    scheduler_debug_u64(thread->tid);
-    serial_write_string_locked(" expected=");
-    scheduler_debug_hex64(expected_cr3);
-    serial_write_string_locked(" actual=");
-    scheduler_debug_hex64(actual_cr3);
+        serial_write_string(
+            " expected="
+        );
+        scheduler_debug_hex64(
+            expected_cr3
+        );
+
+        serial_write_string(
+            " actual="
+        );
+        scheduler_debug_hex64(
+            actual_cr3
+        );
+    }
+
+    /**
+     * Compare only the physical PML4 address.
+     */
 
     if ((actual_cr3 &
          0x000FFFFFFFFFF000ULL) !=
         expected_cr3)
     {
-        serial_write_string_locked(" FAIL\n");
-        serial_lock_end(serial_flags);
+        serial_write_string(
+            " FAIL\n"
+        );
         scheduler_panic(
             "Current CR3 does not match thread address space"
         );
     }
 
-    serial_write_string_locked(" OK\n");
-    serial_lock_end(serial_flags);
+    if (cpu != 0 && (cpu->scheduler_ticks <= 5 || (cpu->scheduler_ticks % 200) == 0))
+    {
+        serial_write_string(
+            " OK\n"
+        );
+    }
 }
 
 
@@ -487,6 +625,174 @@ int scheduler_remove_thread(
     );
 
     return result;
+}
+
+
+/**
+ * ============================================================
+ * Thread migration
+ * ============================================================
+ */
+
+int scheduler_migrate_thread(
+    thread_t *thread,
+    uint32_t from_cpu_id,
+    uint32_t to_cpu_id
+)
+{
+    if (thread == 0 ||
+        thread->is_idle ||
+        from_cpu_id == to_cpu_id)
+    {
+        return -1;
+    }
+
+    cpu_t *from_cpu =
+        cpu_get((uint64_t)from_cpu_id);
+
+    cpu_t *to_cpu =
+        cpu_get((uint64_t)to_cpu_id);
+
+    if (from_cpu == 0 ||
+        to_cpu == 0 ||
+        !from_cpu->online ||
+        !to_cpu->online)
+    {
+        return -1;
+    }
+
+    if (thread->state != THREAD_READY ||
+        !thread->runqueue_linked ||
+        from_cpu->current == thread)
+    {
+        return -1;
+    }
+
+    if (!thread_can_run_on_cpu(
+            thread,
+            (uint64_t)to_cpu_id
+        ))
+    {
+        return -1;
+    }
+
+    /*
+     * Always acquire two CPU runqueue locks in CPU-ID order.
+     * This prevents opposite-direction migrations from deadlocking.
+     */
+    cpu_t *first_cpu;
+    cpu_t *second_cpu;
+
+    if (from_cpu_id < to_cpu_id)
+    {
+        first_cpu = from_cpu;
+        second_cpu = to_cpu;
+    }
+    else
+    {
+        first_cpu = to_cpu;
+        second_cpu = from_cpu;
+    }
+
+    uint64_t first_flags =
+        spin_lock_irqsave(
+            &first_cpu->runqueue_lock
+        );
+
+    uint64_t second_flags =
+        spin_lock_irqsave(
+            &second_cpu->runqueue_lock
+        );
+
+    /*
+     * Re-check after taking both locks.
+     */
+    if (thread->state != THREAD_READY ||
+        !thread->runqueue_linked ||
+        from_cpu->current == thread)
+    {
+        spin_unlock_irqrestore(
+            &second_cpu->runqueue_lock,
+            second_flags
+        );
+
+        spin_unlock_irqrestore(
+            &first_cpu->runqueue_lock,
+            first_flags
+        );
+
+        return -1;
+    }
+
+    /*
+     * Remove from source.
+     */
+    if (runqueue_remove(
+            &from_cpu->runqueue,
+            thread
+        ) != 0)
+    {
+        spin_unlock_irqrestore(
+            &second_cpu->runqueue_lock,
+            second_flags
+        );
+
+        spin_unlock_irqrestore(
+            &first_cpu->runqueue_lock,
+            first_flags
+        );
+
+        return -1;
+    }
+
+    /*
+     * Insert into destination.
+     */
+    if (runqueue_add(
+            &to_cpu->runqueue,
+            thread
+        ) != 0)
+    {
+        /*
+         * Restore the original source placement.
+         */
+        int rollback_result =
+            runqueue_add(
+                &from_cpu->runqueue,
+                thread
+            );
+
+        spin_unlock_irqrestore(
+            &second_cpu->runqueue_lock,
+            second_flags
+        );
+
+        spin_unlock_irqrestore(
+            &first_cpu->runqueue_lock,
+            first_flags
+        );
+
+        if (rollback_result != 0)
+        {
+            scheduler_panic(
+                "Thread migration rollback FAILED"
+            );
+        }
+
+        return -1;
+    }
+
+    spin_unlock_irqrestore(
+        &second_cpu->runqueue_lock,
+        second_flags
+    );
+
+    spin_unlock_irqrestore(
+        &first_cpu->runqueue_lock,
+        first_flags
+    );
+
+    return 0;
 }
 
 
@@ -692,17 +998,35 @@ scheduler_switch_t scheduler_tick(
      * ========================================================
      */
 
-    uint64_t serial_flags = serial_lock_begin();
+    if (cpu->scheduler_ticks <= 5 || (cpu->scheduler_ticks % 200) == 0)
+    {
+        serial_write_string(
+            "\n[SCHED] tick="
+        );
+        scheduler_debug_u64(
+            cpu->scheduler_ticks
+        );
 
-    serial_write_string_locked("\n[SCHED] tick=");
-    scheduler_debug_u64(cpu->scheduler_ticks);
-    serial_write_string_locked(" CPU=");
-    scheduler_debug_u64(cpu->id);
-    serial_write_string_locked("\n");
-    scheduler_debug_thread("[SCHED] current: ", running_thread);
-    serial_write_string_locked("\n");
+        serial_write_string(
+            " CPU="
+        );
+        scheduler_debug_u64(
+            cpu->id
+        );
 
-    serial_lock_end(serial_flags);
+        serial_write_string(
+            "\n"
+        );
+
+        scheduler_debug_thread(
+            "[SCHED] current: ",
+            running_thread
+        );
+
+        serial_write_string(
+            "\n"
+        );
+    }
 
     /**
      * ========================================================
@@ -759,10 +1083,17 @@ scheduler_switch_t scheduler_tick(
     thread_t *next =
         scheduler_next();
 
-    serial_flags = serial_lock_begin();
-    scheduler_debug_thread("[SCHED] next: ", next);
-    serial_write_string_locked("\n");
-    serial_lock_end(serial_flags);
+    if (cpu->scheduler_ticks <= 5 || (cpu->scheduler_ticks % 200) == 0)
+    {
+        scheduler_debug_thread(
+            "[SCHED] next: ",
+            next
+        );
+
+        serial_write_string(
+            "\n"
+        );
+    }
 
     /**
      * ========================================================
@@ -813,7 +1144,7 @@ scheduler_switch_t scheduler_tick(
             next =
                 cpu->idle;
 
-            if (running_thread != cpu->idle)
+            if (running_thread != cpu->idle && !scheduler_integrated_started)
             {
                 serial_write_string(
                     "[SCHED] no runnable workload -> IDLE\n"
@@ -850,7 +1181,7 @@ scheduler_switch_t scheduler_tick(
 
         cpu->no_switches++;
 
-        if (next != cpu->idle)
+        if (next != cpu->idle && !scheduler_integrated_started)
         {
             serial_write_string(
                 "[SCHED] same thread -> no switch\n"
@@ -1024,15 +1355,33 @@ scheduler_switch_t scheduler_tick(
      * ========================================================
      */
 
-    serial_flags = serial_lock_begin();
-    serial_write_string_locked("[SCHED] CPU=");
-    scheduler_debug_u64(cpu->id);
-    serial_write_string_locked(" switch TID=");
-    scheduler_debug_u64(next->tid);
-    serial_write_string_locked(" CR3=");
-    scheduler_debug_hex64(target_cr3);
-    serial_write_string_locked("\n");
-    serial_lock_end(serial_flags);
+    if (cpu->scheduler_ticks <= 5 || (cpu->scheduler_ticks % 200) == 0)
+    {
+        serial_write_string(
+            "[SCHED] CPU="
+        );
+        scheduler_debug_u64(
+            cpu->id
+        );
+
+        serial_write_string(
+            " switch TID="
+        );
+        scheduler_debug_u64(
+            next->tid
+        );
+
+        serial_write_string(
+            " CR3="
+        );
+        scheduler_debug_hex64(
+            target_cr3
+        );
+
+        serial_write_string(
+            "\n"
+        );
+    }
 
     /**
      * ========================================================
@@ -1051,9 +1400,12 @@ scheduler_switch_t scheduler_tick(
         .cr3 = target_cr3
     };
 
-    serial_write_string(
-        "[SCHED] returning switch\n"
-    );
+    if (cpu != 0 && (cpu->scheduler_ticks <= 5 || (cpu->scheduler_ticks % 200) == 0))
+    {
+        serial_write_string(
+            "[SCHED] returning switch\n"
+        );
+    }
 
     return result;
 }
@@ -1149,11 +1501,157 @@ int scheduler_block_current(void)
     current->state =
         THREAD_BLOCKED;
 
-    serial_write_string(
-        "[SCHED] current thread -> BLOCKED\n"
-    );
+    if (!scheduler_integrated_started)
+    {
+        serial_write_string(
+            "[SCHED] current thread -> BLOCKED\n"
+        );
+    }
 
     return 0;
+}
+
+
+/**
+ * ============================================================
+ * Voluntary context switch / reschedule next
+ * ============================================================
+ *
+ * Called when a running thread blocks (e.g. IPC synchronous rendezvous)
+ * or voluntarily yields the CPU from Ring 0 / Syscall.
+ *
+ * Steps:
+ *     1. Select next runnable thread from local runqueue
+ *     2. Fallback to CPU idle thread if runqueue empty
+ *     3. Validate target thread, process, stack, and address space
+ *     4. Commit logical thread and address space (updates TSS.RSP0)
+ *     5. Commit CPU-local current state
+ *     6. Return context switch descriptor (RAX = context, RDX = CR3)
+ * ============================================================
+ */
+
+scheduler_switch_t scheduler_schedule_next(void)
+{
+    scheduler_switch_t no_switch =
+    {
+        .context = 0,
+        .cr3 = 0
+    };
+
+    cpu_t *cpu =
+        cpu_current();
+
+    if (cpu == 0)
+    {
+        scheduler_panic(
+            "scheduler_schedule_next without current CPU"
+        );
+    }
+
+    thread_t *next =
+        scheduler_next();
+
+    if (next == 0)
+    {
+        if (cpu->idle != 0)
+        {
+            next = cpu->idle;
+        }
+        else
+        {
+            cpu->no_switches++;
+            return no_switch;
+        }
+    }
+
+    if (next->process == 0)
+    {
+        scheduler_panic(
+            "Target thread has no process"
+        );
+    }
+
+    if (next->context == 0)
+    {
+        scheduler_panic(
+            "Target thread has no context"
+        );
+    }
+
+    if (!scheduler_context_in_stack(
+            next->context,
+            &next->kernel_stack
+        ))
+    {
+        scheduler_panic(
+            "Target context outside kernel stack"
+        );
+    }
+
+    if (!thread_can_run_on_cpu(
+            next,
+            cpu->id
+        ))
+    {
+        scheduler_panic(
+            "Target thread is not allowed on current CPU"
+        );
+    }
+
+    address_space_t *next_space =
+        next->process->address_space;
+
+    if (next_space == 0)
+    {
+        scheduler_panic(
+            "Target thread has no address space"
+        );
+    }
+
+    if (next_space->pml4_physical == 0)
+    {
+        scheduler_panic(
+            "Target address space has invalid PML4"
+        );
+    }
+
+    if (process_set_current(
+            next->process
+        ) != 0)
+    {
+        scheduler_panic(
+            "process_set_current failed"
+        );
+    }
+
+    if (thread_set_current(
+            next
+        ) != 0)
+    {
+        scheduler_panic(
+            "thread_set_current failed"
+        );
+    }
+
+    uint64_t target_cr3 =
+        next_space->pml4_physical &
+        0x000FFFFFFFFFF000ULL;
+
+    cpu->current =
+        next;
+
+    cpu->current->state =
+        THREAD_RUNNING;
+
+    cpu->context_switches++;
+
+    scheduler_switch_t result =
+    {
+        .context = next->context,
+        .cr3 = target_cr3
+    };
+
+    return result;
 }
 
 
@@ -1247,9 +1745,12 @@ int scheduler_wake_thread_cpu(
         return -1;
     }
 
-    serial_write_string(
-        "[SCHED] blocked thread -> READY\n"
-    );
+    if (!scheduler_integrated_started)
+    {
+        serial_write_string(
+            "[SCHED] blocked thread -> READY\n"
+        );
+    }
 
     return 0;
 }

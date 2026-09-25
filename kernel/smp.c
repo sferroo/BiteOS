@@ -565,6 +565,10 @@ void ap_entry(void)
         "sti"
     );
 
+    serial_write_string(
+        "[AP] STI returned\n"
+    );
+
 
     /*
      * --------------------------------------------------------
@@ -643,7 +647,6 @@ int smp_init(void)
         "[SMP] init\n"
     );
 
-
     /*
      * --------------------------------------------------------
      * Reset startup state.
@@ -652,9 +655,7 @@ int smp_init(void)
 
     smp_online = 0;
     smp_last_apic_id = 0;
-
     smp_scheduler_ready = 0;
-
 
     /*
      * --------------------------------------------------------
@@ -674,97 +675,6 @@ int smp_init(void)
         return -1;
     }
 
-
-    /*
-     * --------------------------------------------------------
-     * Find first offline AP.
-     * --------------------------------------------------------
-     *
-     * We do NOT assume:
-     *
-     *     APIC ID = 1
-     *
-     * Logical CPU mapping was already built by cpu_init().
-     * --------------------------------------------------------
-     */
-
-    cpu_t *target_cpu = 0;
-
-
-    for (uint64_t i = 1;
-         i < CPU_MAX;
-         ++i)
-    {
-        cpu_t *candidate =
-            cpu_get(i);
-
-        if (candidate == 0)
-            continue;
-
-        if (candidate->is_bsp)
-            continue;
-
-        if (candidate->online)
-            continue;
-
-        if (!candidate->present)
-            continue;
-
-        target_cpu =
-            candidate;
-
-        break;
-    }
-
-
-    /*
-     * --------------------------------------------------------
-     * No AP available.
-     * --------------------------------------------------------
-     */
-
-    if (target_cpu == 0)
-    {
-        serial_write_string(
-            "[SMP] no AP candidate\n"
-        );
-
-        return 0;
-    }
-
-
-    /*
-     * --------------------------------------------------------
-     * Diagnostic.
-     * --------------------------------------------------------
-     */
-
-    serial_write_string(
-        "[SMP] AP candidate found\n"
-    );
-
-    serial_write_string(
-        "[SMP] starting AP\n"
-    );
-
-
-    /*
-     * --------------------------------------------------------
-     * Never target BSP.
-     * --------------------------------------------------------
-     */
-
-    if (target_cpu->apic_id ==
-        apic->apic_id)
-    {
-        serial_write_string(
-            "[SMP] target is BSP\n"
-        );
-
-        return -1;
-    }
-
-
     /*
      * --------------------------------------------------------
      * AP trampoline vector.
@@ -783,135 +693,183 @@ int smp_init(void)
     const uint8_t trampoline_vector =
         0x08;
 
+    uint32_t started_count = 0;
 
     /*
      * --------------------------------------------------------
-     * Start AP:
-     *
-     *     INIT
-     *       ↓
-     *     SIPI
-     *       ↓
-     *     SIPI
-     * --------------------------------------------------------
-     */
-
-    if (ap_start_cpu(
-            target_cpu->apic_id,
-            trampoline_vector
-        ) != 0)
-    {
-        serial_write_string(
-            "[SMP] AP startup FAILED\n"
-        );
-
-        return -1;
-    }
-
-
-    /*
-     * --------------------------------------------------------
-     * Wait for AP to finish local initialization.
-     * --------------------------------------------------------
-     */
-
-    uint64_t timeout =
-        1000000ULL;
-
-
-    while (smp_online == 0 &&
-           timeout != 0)
-    {
-        __asm__ __volatile__(
-            "pause"
-        );
-
-        --timeout;
-    }
-
-
-    /*
-     * --------------------------------------------------------
-     * Verify AP reached ONLINE.
-     * --------------------------------------------------------
-     */
-
-    if (smp_online == 0)
-    {
-        serial_write_string(
-            "[SMP] AP ONLINE timeout\n"
-        );
-
-        return -1;
-    }
-
-
-    /*
-     * --------------------------------------------------------
-     * Verify target CPU state.
-     * --------------------------------------------------------
-     */
-
-    if (!target_cpu->online)
-    {
-        serial_write_string(
-            "[SMP] target CPU not online\n"
-        );
-
-        return -1;
-    }
-
-
-    if (!target_cpu->initialized)
-    {
-        serial_write_string(
-            "[SMP] target CPU not initialized\n"
-        );
-
-        return -1;
-    }
-
-
-    /*
-     * --------------------------------------------------------
-     * Verify physical identity.
-     * --------------------------------------------------------
-     */
-
-    if (smp_last_apic_id !=
-        target_cpu->apic_id)
-    {
-        serial_write_string(
-            "[SMP] APIC identity mismatch\n"
-        );
-
-        return -1;
-    }
-
-
-    /*
-     * --------------------------------------------------------
-     * Success.
+     * Start every present offline AP.
      * --------------------------------------------------------
      *
-     * IMPORTANT:
+     * CPU0 is the BSP.
      *
-     * CPU1 is ONLINE here, but its scheduler is still blocked
-     * by smp_scheduler_ready.
-     *
-     * smp_init() returns to the BSP.
+     * cpu_init() has already created the logical CPU mapping,
+     * so iterate over the complete CPU table instead of stopping
+     * after the first AP.
+     * --------------------------------------------------------
+     */
+
+    for (uint64_t i = 1;
+         i < CPU_MAX;
+         ++i)
+    {
+        cpu_t *target_cpu =
+            cpu_get(i);
+
+        if (target_cpu == 0)
+            continue;
+
+        if (target_cpu->is_bsp)
+            continue;
+
+        if (target_cpu->online)
+            continue;
+
+        if (!target_cpu->present)
+            continue;
+
+        serial_write_string(
+            "[SMP] AP candidate found\n"
+        );
+
+        serial_write_string(
+            "[SMP] starting AP\n"
+        );
+
+        /*
+         * ----------------------------------------------------
+         * Never target BSP.
+         * ----------------------------------------------------
+         */
+
+        if (target_cpu->apic_id ==
+            apic->apic_id)
+        {
+            serial_write_string(
+                "[SMP] target is BSP\n"
+            );
+
+            return -1;
+        }
+
+        /*
+         * ----------------------------------------------------
+         * Start AP:
+         *
+         *     INIT
+         *       ↓
+         *     SIPI
+         *       ↓
+         *     SIPI
+         * ----------------------------------------------------
+         */
+
+        if (ap_start_cpu(
+                target_cpu->apic_id,
+                trampoline_vector
+            ) != 0)
+        {
+            serial_write_string(
+                "[SMP] AP startup FAILED\n"
+            );
+
+            return -1;
+        }
+
+        /*
+         * ----------------------------------------------------
+         * Wait for THIS AP to finish local initialization.
+         * ----------------------------------------------------
+         *
+         * smp_online is a counter. Once CPU1 is online it is
+         * already non-zero, so it cannot be used to wait for
+         * CPU2, CPU3, etc. Instead wait for the exact target.
+         * ----------------------------------------------------
+         */
+
+        uint64_t timeout =
+            1000000ULL;
+
+        while (!target_cpu->online &&
+               timeout != 0)
+        {
+            __asm__ __volatile__(
+                "pause"
+            );
+
+            --timeout;
+        }
+
+        if (!target_cpu->online)
+        {
+            serial_write_string(
+                "[SMP] AP ONLINE timeout\n"
+            );
+
+            return -1;
+        }
+
+        if (!target_cpu->initialized)
+        {
+            serial_write_string(
+                "[SMP] target CPU not initialized\n"
+            );
+
+            return -1;
+        }
+
+        /*
+         * ----------------------------------------------------
+         * Verify physical identity.
+         * ----------------------------------------------------
+         */
+
+        if (smp_last_apic_id !=
+            target_cpu->apic_id)
+        {
+            serial_write_string(
+                "[SMP] APIC identity mismatch\n"
+            );
+
+            return -1;
+        }
+
+        ++started_count;
+
+        serial_write_string(
+            "[SMP] AP startup OK\n"
+        );
+    }
+
+    /*
+     * --------------------------------------------------------
+     * All present APs have been started.
+     * --------------------------------------------------------
+     */
+
+    if (started_count == 0)
+    {
+        serial_write_string(
+            "[SMP] no AP candidate\n"
+        );
+    }
+    else
+    {
+        serial_write_string(
+            "[SMP] all APs started\n"
+        );
+    }
+
+    /*
+     * --------------------------------------------------------
+     * All APs are ONLINE here, but their schedulers are still
+     * blocked by smp_scheduler_ready.
      *
      * The BSP can now create and configure scheduler threads.
      * After their runqueues are ready it must call:
      *
      *     smp_scheduler_set_ready();
-     *
      * --------------------------------------------------------
      */
-
-    serial_write_string(
-        "[SMP] AP startup OK\n"
-    );
 
     return 0;
 }

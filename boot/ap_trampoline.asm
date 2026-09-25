@@ -1,5 +1,8 @@
 bits 16
 
+%define AP_STACK_COUNT 8
+%define AP_STACK_SIZE  16384
+
 section .ap_trampoline
 align 4096
 
@@ -8,7 +11,6 @@ global ap_trampoline_end
 
 extern ap_entry
 extern p4_table
-extern ap_stack_top
 
 
 ap_trampoline_start:
@@ -140,10 +142,43 @@ ap_long_mode:
 
 
     ; ============================================================
-    ; AP stack
+    ; Per-CPU trampoline stack
+    ; ============================================================
+    ;
+    ; IMPORTANT:
+    ;
+    ; The previous implementation used a single shared symbol
+    ; (ap_stack_top) as the boot stack for every AP. No AP ever
+    ; switches away from this stack afterwards -- ap_entry() runs
+    ; entirely on it, including its "wait for scheduler ready"
+    ; spin loop.
+    ;
+    ; With a single AP (-smp 2) this was never a problem: there
+    ; was no concurrent user. With multiple APs (-smp 4), once
+    ; every AP is released from the scheduler-ready gate they all
+    ; resume executing C code (sti, apic_timer_start, ...) at
+    ; roughly the same time, all still on that same shared stack
+    ; memory -- corrupting each other's return addresses and
+    ; local variables. This produced the intermittent #GP /
+    ; invalid-opcode faults observed on different CPUs from one
+    ; boot to the next.
+    ;
+    ; Fix: give every AP a private stack slot, assigned through
+    ; an atomic increment. This needs no APIC-ID mapping and is
+    ; correct whether APs start sequentially or concurrently.
     ; ============================================================
 
-    mov rsp, ap_stack_top
+    mov eax, 1
+    lock xadd [ap_stack_index], eax
+
+    ; eax = this AP's unique slot index (0-based).
+    ; Guard against more APs starting than slots available.
+    and eax, (AP_STACK_COUNT - 1)
+
+    mov edx, AP_STACK_SIZE
+    mul edx                      ; eax = index * AP_STACK_SIZE
+
+    lea rsp, [ap_boot_stacks + rax + AP_STACK_SIZE]
 
     and rsp, -16
 
@@ -239,6 +274,30 @@ ap_gdt_end:
 
 
 ap_trampoline_end:
+
+
+; =================================================================
+; Per-AP boot stacks
+; =================================================================
+;
+; Lives in the normal kernel image (.bss), NOT inside the
+; ap_trampoline_start/ap_trampoline_end range, so it does not
+; bloat whatever fixed-size copy places the trampoline blob into
+; low memory.
+;
+; AP_STACK_COUNT must remain a power of two (used with AND for
+; wraparound safety). 16 KiB per AP mirrors the TSS emergency
+; stack size already used elsewhere in the project.
+; =================================================================
+
+section .bss
+align 16
+
+ap_boot_stacks:
+    resb AP_STACK_SIZE * AP_STACK_COUNT
+
+ap_stack_index:
+    resd 1
 
 
 section .note.GNU-stack noalloc noexec nowrite progbits

@@ -52,6 +52,10 @@
 
 #include "smp.h"
 
+#include "user_space.h"
+#include "ipc.h"
+
+
 /*
 
  * ============================================================
@@ -111,6 +115,58 @@ static void scheduler_rr_f(void);
 static void scheduler_rr_run(uint32_t index);
 
 static int scheduler_rr_activate(void);
+
+static int scheduler_affinity_self_test(void);
+static int scheduler_migration_self_test(void);
+static int scheduler_migration_stress_self_test(void);
+
+
+/*
+ * ============================================================
+ * Integrated SMP scheduler stress test
+ * ============================================================
+ *
+ * This test intentionally runs on top of the already validated
+ * scheduler primitives. It does not replace or bypass them.
+ *
+ * Four workers are pinned one-per-CPU and continuously execute.
+ * A controller on CPU0 periodically wakes blocked workers and
+ * repeatedly migrates a READY control thread through:
+ *
+ *     CPU0 -> CPU1 -> CPU2 -> CPU3 -> CPU0
+ *
+ * The test therefore exercises preemption, blocking/wake,
+ * cross-CPU wake, affinity and migration while all CPUs are
+ * simultaneously executing scheduler workload.
+ */
+
+#define SCHED_INTEGRATED_CPU_COUNT       4
+#define SCHED_INTEGRATED_TEST_TICKS      1800
+#define SCHED_INTEGRATED_WORKER_COUNT    4
+#define SCHED_INTEGRATED_BLOCK_PERIOD    0x40000ULL
+
+static volatile uint64_t scheduler_integrated_worker_count[SCHED_INTEGRATED_WORKER_COUNT];
+static volatile uint64_t scheduler_integrated_wake_count;
+static volatile uint64_t scheduler_integrated_migration_count;
+static volatile uint64_t scheduler_integrated_migration_attempts;
+static volatile uint64_t scheduler_integrated_invariant_failures;
+volatile uint8_t scheduler_integrated_started;
+static volatile uint8_t scheduler_integrated_finished;
+static volatile uint64_t scheduler_integrated_end_tick;
+
+static thread_t *scheduler_integrated_workers[SCHED_INTEGRATED_WORKER_COUNT];
+static thread_t *scheduler_integrated_controller;
+static thread_t *scheduler_integrated_migration_target;
+
+static void scheduler_integrated_worker_run(uint32_t index);
+static void scheduler_integrated_worker0(void);
+static void scheduler_integrated_worker1(void);
+static void scheduler_integrated_worker2(void);
+static void scheduler_integrated_worker3(void);
+static void scheduler_integrated_migration_target_run(void);
+static void scheduler_integrated_controller_run(void);
+static int scheduler_integrated_start(void);
+
 
 /*
 
@@ -197,6 +253,20 @@ static volatile uint8_t scheduler_test_a_woken;
 static volatile uint8_t scheduler_test_a_resume_logged;
 
 static thread_t *scheduler_test_a_thread;
+static thread_t *scheduler_test_b_thread;
+
+void ipc_rendezvous_trigger_next_tests(void)
+{
+    if (scheduler_test_a_thread != 0)
+    {
+        scheduler_wake_thread_cpu(scheduler_test_a_thread, 0);
+    }
+    if (scheduler_test_b_thread != 0)
+    {
+        scheduler_wake_thread_cpu(scheduler_test_b_thread, 1);
+    }
+    (void)scheduler_integrated_start();
+}
 
 static void scheduler_debug_write_hex64(uint64_t value)
 
@@ -993,6 +1063,1069 @@ static int scheduler_rr_activate(void)
 
 }
 
+static int scheduler_affinity_self_test(void)
+{
+
+    /*
+     * ============================================================
+     * Scheduler CPU affinity self-test
+     * ============================================================
+     *
+     * Validate scheduler-side affinity enforcement:
+     *
+     *   1. A CPU0-only thread cannot be queued on CPU1.
+     *   2. The same thread can be queued on CPU0.
+     *   3. A blocked CPU0-only thread cannot be woken on CPU1.
+     *   4. The same thread can be woken on CPU0.
+     *
+     * Successful queue/wake operations are removed immediately so
+     * this test does not leave runnable test state behind.
+     */
+
+    if (cpu_get(0) == 0 ||
+        cpu_get(1) == 0 ||
+        !cpu_get(0)->online ||
+        !cpu_get(1)->online)
+    {
+        serial_write_string(
+            "[SCHED-AFFINITY] CPU0/CPU1 not online\n"
+        );
+
+        return -1;
+    }
+
+    process_t *process =
+        process_create(
+            (uint64_t)(uintptr_t)scheduler_test_a
+        );
+
+    if (process == 0)
+    {
+        serial_write_string(
+            "[SCHED-AFFINITY] process creation FAILED\n"
+        );
+
+        return -1;
+    }
+
+    thread_t *thread =
+        thread_create(process);
+
+    if (thread == 0)
+    {
+        serial_write_string(
+            "[SCHED-AFFINITY] thread creation FAILED\n"
+        );
+
+        return -1;
+    }
+
+    if (thread_set_affinity(thread, 0x1ULL) != 0)
+    {
+        serial_write_string(
+            "[SCHED-AFFINITY] set CPU0 affinity FAILED\n"
+        );
+
+        return -1;
+    }
+
+    thread->state = THREAD_READY;
+
+    /*
+     * CPU1 must reject a CPU0-only thread.
+     */
+    if (scheduler_add_thread_cpu(thread, 1) == 0)
+    {
+        serial_write_string(
+            "[SCHED-AFFINITY] add on CPU1 incorrectly accepted\n"
+        );
+
+        return -1;
+    }
+
+    serial_write_string(
+        "[SCHED-AFFINITY] CPU1 rejection -> OK\n"
+    );
+
+    /*
+     * CPU0 must accept the same thread.
+     */
+    if (scheduler_add_thread_cpu(thread, 0) != 0)
+    {
+        serial_write_string(
+            "[SCHED-AFFINITY] add on CPU0 FAILED\n"
+        );
+
+        return -1;
+    }
+
+    if (scheduler_remove_thread(thread) != 0)
+    {
+        serial_write_string(
+            "[SCHED-AFFINITY] CPU0 removal FAILED\n"
+        );
+
+        return -1;
+    }
+
+    serial_write_string(
+        "[SCHED-AFFINITY] CPU0 add/remove -> OK\n"
+    );
+
+    thread->state = THREAD_BLOCKED;
+
+    /*
+     * CPU1 must reject waking a CPU0-only thread.
+     */
+    if (scheduler_wake_thread_cpu(thread, 1) == 0)
+    {
+        serial_write_string(
+            "[SCHED-AFFINITY] wake on CPU1 incorrectly accepted\n"
+        );
+
+        return -1;
+    }
+
+    serial_write_string(
+        "[SCHED-AFFINITY] CPU1 wake rejection -> OK\n"
+    );
+
+    /*
+     * CPU0 must accept the wake.
+     */
+    if (scheduler_wake_thread_cpu(thread, 0) != 0)
+    {
+        serial_write_string(
+            "[SCHED-AFFINITY] wake on CPU0 FAILED\n"
+        );
+
+        return -1;
+    }
+
+    if (scheduler_remove_thread(thread) != 0)
+    {
+        serial_write_string(
+            "[SCHED-AFFINITY] post-wake removal FAILED\n"
+        );
+
+        return -1;
+    }
+
+    serial_write_string(
+        "[SCHED-AFFINITY] CPU0 wake/remove -> OK\n"
+    );
+
+    if (thread_destroy(thread) != 0)
+    {
+        serial_write_string(
+            "[SCHED-AFFINITY] thread cleanup FAILED\n"
+        );
+
+        return -1;
+    }
+
+    serial_write_string(
+        "[SCHED-AFFINITY] scheduler affinity -> OK\n"
+    );
+
+    return 0;
+}
+
+static int scheduler_migration_stress_self_test(void)
+{
+    /*
+     * ============================================================
+     * Scheduler migration stress self-test
+     * ============================================================
+     *
+     * Repeatedly migrate one READY thread around all four online
+     * CPUs. After every migration verify:
+     *
+     *   - source queue count decreases to zero
+     *   - destination queue count becomes one
+     *   - runqueue_linked remains asserted
+     *   - the thread remains READY
+     *   - the destination respects affinity
+     *
+     * This is intentionally single-threaded at the test level:
+     * the SMP scheduler is already running elsewhere, while this
+     * test specifically stresses the migration primitive and its
+     * two-queue locking protocol.
+     */
+
+    if (cpu_get(0) == 0 ||
+        cpu_get(1) == 0 ||
+        cpu_get(2) == 0 ||
+        cpu_get(3) == 0 ||
+        !cpu_get(0)->online ||
+        !cpu_get(1)->online ||
+        !cpu_get(2)->online ||
+        !cpu_get(3)->online)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION-STRESS] CPU0-CPU3 not online\n"
+        );
+
+        return -1;
+    }
+
+    process_t *process =
+        process_create(
+            (uint64_t)(uintptr_t)scheduler_test_a
+        );
+
+    if (process == 0)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION-STRESS] process creation FAILED\n"
+        );
+
+        return -1;
+    }
+
+    thread_t *thread =
+        thread_create(process);
+
+    if (thread == 0)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION-STRESS] thread creation FAILED\n"
+        );
+
+        return -1;
+    }
+
+    if (thread_set_affinity(
+            thread,
+            0xFULL
+        ) != 0)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION-STRESS] affinity setup FAILED\n"
+        );
+
+        return -1;
+    }
+
+    thread->state =
+        THREAD_READY;
+
+    if (scheduler_add_thread_cpu(
+            thread,
+            0
+        ) != 0)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION-STRESS] initial placement FAILED\n"
+        );
+
+        return -1;
+    }
+
+    /*
+     * 256 complete laps:
+     *
+     *     0 -> 1 -> 2 -> 3 -> 0
+     *
+     * 1024 migrations total.
+     */
+    const uint32_t laps = 256;
+
+    for (uint32_t lap = 0;
+         lap < laps;
+         lap++)
+    {
+        const uint32_t path[5] =
+        {
+            0,
+            1,
+            2,
+            3,
+            0
+        };
+
+        for (uint32_t step = 0;
+             step < 4;
+             step++)
+        {
+            uint32_t from_cpu =
+                path[step];
+
+            uint32_t to_cpu =
+                path[step + 1];
+
+            if (scheduler_migrate_thread(
+                    thread,
+                    from_cpu,
+                    to_cpu
+                ) != 0)
+            {
+                serial_write_string(
+                    "[SCHED-MIGRATION-STRESS] migration FAILED\n"
+                );
+
+                return -1;
+            }
+
+            if (thread->state != THREAD_READY ||
+                thread->runqueue_linked == 0 ||
+                !thread_can_run_on_cpu(
+                    thread,
+                    (uint64_t)to_cpu
+                ))
+            {
+                serial_write_string(
+                    "[SCHED-MIGRATION-STRESS] thread invariant FAILED\n"
+                );
+
+                return -1;
+            }
+
+            if (runqueue_count(
+                    &cpu_get((uint64_t)from_cpu)->runqueue
+                ) != 0)
+            {
+                serial_write_string(
+                    "[SCHED-MIGRATION-STRESS] source queue count FAILED\n"
+                );
+
+                return -1;
+            }
+
+            if (runqueue_count(
+                    &cpu_get((uint64_t)to_cpu)->runqueue
+                ) != 1)
+            {
+                serial_write_string(
+                    "[SCHED-MIGRATION-STRESS] destination queue count FAILED\n"
+                );
+
+                return -1;
+            }
+
+            if (runqueue_next(
+                    &cpu_get((uint64_t)to_cpu)->runqueue
+                ) != thread)
+            {
+                serial_write_string(
+                    "[SCHED-MIGRATION-STRESS] destination selection FAILED\n"
+                );
+
+                return -1;
+            }
+        }
+    }
+
+    serial_write_string(
+        "[SCHED-MIGRATION-STRESS] 1024 migrations -> OK\n"
+    );
+
+    /*
+     * Final placement is CPU0.
+     */
+    if (scheduler_remove_thread(
+            thread
+        ) != 0)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION-STRESS] cleanup FAILED\n"
+        );
+
+        return -1;
+    }
+
+    if (thread->runqueue_linked != 0)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION-STRESS] unlink invariant FAILED\n"
+        );
+
+        return -1;
+    }
+
+    if (thread_destroy(
+            thread
+        ) != 0)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION-STRESS] thread destroy FAILED\n"
+        );
+
+        return -1;
+    }
+
+    serial_write_string(
+        "[SCHED-MIGRATION-STRESS] scheduler migration stress -> OK\n"
+    );
+
+    return 0;
+}
+
+
+static int scheduler_migration_self_test(void)
+{
+    /*
+     * ============================================================
+     * Scheduler thread migration self-test
+     * ============================================================
+     *
+     * Validate movement between per-CPU runqueues:
+     *
+     *   CPU0 -> CPU1 -> CPU2 -> CPU0
+     *
+     * Also verify that affinity blocks a migration to a CPU that
+     * is outside the thread's affinity mask.
+     */
+
+    if (cpu_get(0) == 0 ||
+        cpu_get(1) == 0 ||
+        cpu_get(2) == 0 ||
+        !cpu_get(0)->online ||
+        !cpu_get(1)->online ||
+        !cpu_get(2)->online)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION] CPU0/CPU1/CPU2 not online\n"
+        );
+
+        return -1;
+    }
+
+    process_t *process =
+        process_create(
+            (uint64_t)(uintptr_t)scheduler_test_a
+        );
+
+    if (process == 0)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION] process creation FAILED\n"
+        );
+
+        return -1;
+    }
+
+    thread_t *thread =
+        thread_create(process);
+
+    if (thread == 0)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION] thread creation FAILED\n"
+        );
+
+        return -1;
+    }
+
+    if (thread_set_affinity(
+            thread,
+            0x7ULL
+        ) != 0)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION] affinity setup FAILED\n"
+        );
+
+        return -1;
+    }
+
+    thread->state =
+        THREAD_READY;
+
+    if (scheduler_add_thread_cpu(
+            thread,
+            0
+        ) != 0)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION] CPU0 placement FAILED\n"
+        );
+
+        return -1;
+    }
+
+    serial_write_string(
+        "[SCHED-MIGRATION] CPU0 placement -> OK\n"
+    );
+
+    if (scheduler_migrate_thread(
+            thread,
+            0,
+            1
+        ) != 0)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION] CPU0 -> CPU1 FAILED\n"
+        );
+
+        return -1;
+    }
+
+    serial_write_string(
+        "[SCHED-MIGRATION] CPU0 -> CPU1 -> OK\n"
+    );
+
+    if (scheduler_migrate_thread(
+            thread,
+            1,
+            2
+        ) != 0)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION] CPU1 -> CPU2 FAILED\n"
+        );
+
+        return -1;
+    }
+
+    serial_write_string(
+        "[SCHED-MIGRATION] CPU1 -> CPU2 -> OK\n"
+    );
+
+    /*
+     * Remove CPU1 from the affinity mask.
+     * CPU2 -> CPU1 must now be rejected without moving the thread.
+     */
+    if (thread_set_affinity(
+            thread,
+            0x5ULL
+        ) != 0)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION] restricted affinity setup FAILED\n"
+        );
+
+        return -1;
+    }
+
+    if (scheduler_migrate_thread(
+            thread,
+            2,
+            1
+        ) == 0)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION] affinity rejection FAILED\n"
+        );
+
+        return -1;
+    }
+
+    serial_write_string(
+        "[SCHED-MIGRATION] affinity rejection -> OK\n"
+    );
+
+    if (thread_set_affinity(
+            thread,
+            0x7ULL
+        ) != 0)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION] affinity restore FAILED\n"
+        );
+
+        return -1;
+    }
+
+    if (scheduler_migrate_thread(
+            thread,
+            2,
+            0
+        ) != 0)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION] CPU2 -> CPU0 FAILED\n"
+        );
+
+        return -1;
+    }
+
+    serial_write_string(
+        "[SCHED-MIGRATION] CPU2 -> CPU0 -> OK\n"
+    );
+
+    if (scheduler_remove_thread(
+            thread
+        ) != 0)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION] CPU0 cleanup FAILED\n"
+        );
+
+        return -1;
+    }
+
+    if (thread_destroy(
+            thread
+        ) != 0)
+    {
+        serial_write_string(
+            "[SCHED-MIGRATION] thread cleanup FAILED\n"
+        );
+
+        return -1;
+    }
+
+    serial_write_string(
+        "[SCHED-MIGRATION] scheduler migration -> OK\n"
+    );
+
+    return 0;
+}
+
+
+
+static void scheduler_integrated_worker_run(uint32_t index)
+{
+    if (index >= SCHED_INTEGRATED_WORKER_COUNT)
+    {
+        for (;;)
+            __asm__ __volatile__("hlt");
+    }
+
+    for (;;)
+    {
+        scheduler_integrated_worker_count[index]++;
+
+        /*
+         * Periodically block the current worker. The controller
+         * wakes it on the worker's own CPU, exercising the real
+         * block/wake path without voluntary yielding.
+         */
+        if ((scheduler_integrated_worker_count[index] %
+             SCHED_INTEGRATED_BLOCK_PERIOD) == 0)
+        {
+            int block_res = scheduler_block_current();
+            if (block_res != 0)
+            {
+                scheduler_integrated_invariant_failures++;
+                serial_write_string("[BITEOS-INTEGRATED] WORKER BLOCK FAILED: worker=");
+                serial_write_u64((uint64_t)index);
+                serial_write_string("\n");
+            }
+
+            /*
+             * Wait until this worker is descheduled and subsequently
+             * woken back by the controller. Prevents calling
+             * scheduler_block_current() repeatedly while already BLOCKED.
+             */
+            cpu_t *cpu = cpu_current();
+            thread_t *self = (cpu != 0) ? cpu->current : 0;
+
+            while (self != 0 && self->state != THREAD_RUNNING)
+            {
+                __asm__ __volatile__("hlt");
+            }
+        } 
+
+        __asm__ __volatile__("pause");
+    }
+}
+
+static void scheduler_integrated_worker0(void)
+{
+    scheduler_integrated_worker_run(0);
+}
+
+static void scheduler_integrated_worker1(void)
+{
+    scheduler_integrated_worker_run(1);
+}
+
+static void scheduler_integrated_worker2(void)
+{
+    scheduler_integrated_worker_run(2);
+}
+
+static void scheduler_integrated_worker3(void)
+{
+    scheduler_integrated_worker_run(3);
+}
+
+static void scheduler_integrated_migration_target_run(void)
+{
+    /*
+     * The controller deliberately wakes this thread before each
+     * migration sequence. Once scheduled, it returns to BLOCKED so
+     * the next cycle can start from a known state.
+     */
+    for (;;)
+    {
+        int block_res = scheduler_block_current();
+        if (block_res != 0)
+        {
+            scheduler_integrated_invariant_failures++;
+            serial_write_string("[BITEOS-INTEGRATED] TARGET BLOCK FAILED\n");
+        }
+
+        /*
+         * Wait until this thread is descheduled and subsequently
+         * woken back to THREAD_RUNNING by the controller.
+         * This prevents calling scheduler_block_current() again
+         * on spurious IRQs while already in THREAD_BLOCKED state.
+         */
+        cpu_t *cpu = cpu_current();
+        thread_t *self = (cpu != 0) ? cpu->current : 0;
+
+        while (self != 0 && self->state != THREAD_RUNNING)
+        {
+            __asm__ __volatile__("hlt");
+        }
+    }
+}
+
+static void scheduler_integrated_controller_run(void)
+{
+    cpu_t *cpu = cpu_current();
+
+    if (cpu == 0)
+    {
+        for (;;)
+            __asm__ __volatile__("cli\nhlt");
+    }
+
+    scheduler_integrated_started = 1;
+    scheduler_integrated_end_tick =
+        cpu->scheduler_ticks + SCHED_INTEGRATED_TEST_TICKS;
+
+    serial_write_string(
+        "\n[BITEOS-INTEGRATED] ========================================\n"
+        "[BITEOS-INTEGRATED] SMP scheduler integration START\n"
+        "[BITEOS-INTEGRATED] CPUs=4 duration="
+    );
+    serial_write_u64(
+        SCHED_INTEGRATED_TEST_TICKS
+    );
+    serial_write_string(
+        " scheduler ticks\n"
+        "[BITEOS-INTEGRATED] workload + block/wake + migration\n"
+        "[BITEOS-INTEGRATED] ========================================\n"
+    );
+
+    while (cpu->scheduler_ticks < scheduler_integrated_end_tick)
+    {
+        /* Cross-CPU wake attempts for all four workers. */
+        for (uint32_t i = 0; i < SCHED_INTEGRATED_WORKER_COUNT; i++)
+        {
+            thread_t *worker = scheduler_integrated_workers[i];
+
+            if (worker != 0 && worker->state == THREAD_BLOCKED)
+            {
+                if (scheduler_wake_thread_cpu(worker, i) == 0)
+                {
+                    scheduler_integrated_wake_count++;
+                }
+            }
+        }
+
+        /*
+         * Migration target starts blocked. Wake it on CPU0 and,
+         * while it is READY, move it through all four runqueues.
+         */
+        thread_t *target = scheduler_integrated_migration_target;
+
+        if (target != 0 && target->state == THREAD_BLOCKED)
+        {
+            if (scheduler_wake_thread_cpu(target, 0) == 0)
+            {
+                scheduler_integrated_wake_count++;
+
+                const uint32_t path[5] = { 0, 1, 2, 3, 0 };
+
+                for (uint32_t step = 0; step < 4; step++)
+                {
+                    uint32_t from_cpu = path[step];
+                    uint32_t to_cpu = path[step + 1];
+
+                    scheduler_integrated_migration_attempts++;
+
+                    if (scheduler_migrate_thread(
+                            target,
+                            from_cpu,
+                            to_cpu
+                        ) == 0)
+                    {
+                        scheduler_integrated_migration_count++;
+
+                        if (target->state != THREAD_READY ||
+    target->runqueue_linked == 0 ||
+    !thread_can_run_on_cpu(
+        target,
+        (uint64_t)to_cpu
+    ))
+{ 
+    scheduler_integrated_invariant_failures++;
+
+    serial_write_string(
+        "[BITEOS-INTEGRATED] MIGRATION INVARIANT FAILED: "
+    );
+
+    serial_write_string("state=");
+
+    serial_write_u64(
+        (uint64_t)target->state
+    );
+
+    serial_write_string(" linked=");
+
+    serial_write_u64(
+        (uint64_t)target->runqueue_linked
+    );
+
+    serial_write_string(" affinity=");
+
+    scheduler_debug_write_hex64(
+        target->affinity_mask
+    );
+
+    serial_write_string(" expected_cpu=");
+
+    serial_write_u64(
+        (uint64_t)to_cpu
+    );
+
+    serial_write_string("\n");
+}
+                    }
+                }
+            }
+        }
+
+        /*
+         * Keep the controller itself preemptible and let the LAPIC
+         * timer provide the actual scheduler clock.
+         */
+        __asm__ __volatile__("pause");
+    }
+
+    scheduler_integrated_finished = 1;
+
+    serial_write_string(
+        "[BITEOS-INTEGRATED] ========================================\n"
+        "[BITEOS-INTEGRATED] RESULT\n"
+        "[BITEOS-INTEGRATED] ========================================\n"
+        "[BITEOS-INTEGRATED] migration attempts = "
+    );
+    scheduler_debug_write_hex64(
+        scheduler_integrated_migration_attempts
+    );
+    serial_write_string(
+        "\n[BITEOS-INTEGRATED] migrations completed = "
+    );
+    scheduler_debug_write_hex64(
+        scheduler_integrated_migration_count
+    );
+    serial_write_string(
+        "\n[BITEOS-INTEGRATED] wakeups completed = "
+    );
+    scheduler_debug_write_hex64(
+        scheduler_integrated_wake_count
+    );
+    serial_write_string(
+        "\n[BITEOS-INTEGRATED] invariant failures = "
+    );
+    scheduler_debug_write_hex64(
+        scheduler_integrated_invariant_failures
+    );
+    serial_write_string(
+        "\n"
+    );
+
+    if (scheduler_integrated_migration_count == 0 ||
+        scheduler_integrated_wake_count == 0 ||
+        scheduler_integrated_invariant_failures != 0)
+    {
+        serial_write_string(
+            "[BITEOS-INTEGRATED] RESULT -> FAILED\n"
+        );
+    }
+    else
+    {
+        serial_write_string(
+            "[BITEOS-INTEGRATED] RESULT -> OK\n"
+        );
+    }
+
+    /* Controller no longer participates after the test. */
+    if (scheduler_block_current() != 0)
+    {
+        scheduler_integrated_invariant_failures++;
+        serial_write_string("[BITEOS-INTEGRATED] CONTROLLER BLOCK FAILED\n");
+    }
+
+    for (;;)
+        __asm__ __volatile__("hlt");
+}
+
+static int scheduler_integrated_start(void)
+{
+    if (cpu_get(0) == 0 ||
+        cpu_get(1) == 0 ||
+        cpu_get(2) == 0 ||
+        cpu_get(3) == 0 ||
+        !cpu_get(0)->online ||
+        !cpu_get(1)->online ||
+        !cpu_get(2)->online ||
+        !cpu_get(3)->online)
+    {
+        serial_write_string(
+            "[BITEOS-INTEGRATED] CPU0-CPU3 not online\n"
+        );
+        return -1;
+    }
+
+    process_t *processes[SCHED_INTEGRATED_WORKER_COUNT + 2] = { 0 };
+
+    processes[0] = process_create(
+        (uint64_t)(uintptr_t)scheduler_integrated_worker0
+    );
+    processes[1] = process_create(
+        (uint64_t)(uintptr_t)scheduler_integrated_worker1
+    );
+    processes[2] = process_create(
+        (uint64_t)(uintptr_t)scheduler_integrated_worker2
+    );
+    processes[3] = process_create(
+        (uint64_t)(uintptr_t)scheduler_integrated_worker3
+    );
+    processes[4] = process_create(
+        (uint64_t)(uintptr_t)scheduler_integrated_migration_target_run
+    );
+    processes[5] = process_create(
+        (uint64_t)(uintptr_t)scheduler_integrated_controller_run
+    );
+
+    for (uint32_t i = 0; i < SCHED_INTEGRATED_WORKER_COUNT + 2; i++)
+    {
+        if (processes[i] == 0)
+        {
+            serial_write_string(
+                "[BITEOS-INTEGRATED] process creation FAILED\n"
+            );
+            return -1;
+        }
+    }
+
+    for (uint32_t i = 0; i < SCHED_INTEGRATED_WORKER_COUNT; i++)
+    {
+        scheduler_integrated_workers[i] =
+            thread_create(processes[i]);
+
+        if (scheduler_integrated_workers[i] == 0)
+        {
+            serial_write_string(
+                "[BITEOS-INTEGRATED] worker creation FAILED\n"
+            );
+            return -1;
+        }
+
+        scheduler_integrated_workers[i]->priority = 0;
+        scheduler_integrated_workers[i]->state = THREAD_READY;
+
+        if (thread_set_affinity(
+                scheduler_integrated_workers[i],
+                (1ULL << i)
+            ) != 0)
+        {
+            serial_write_string(
+                "[BITEOS-INTEGRATED] worker affinity FAILED\n"
+            );
+            return -1;
+        }
+    }
+
+    scheduler_integrated_migration_target =
+        thread_create(processes[4]);
+
+    scheduler_integrated_controller =
+        thread_create(processes[5]);
+
+    if (scheduler_integrated_migration_target == 0 ||
+        scheduler_integrated_controller == 0)
+    {
+        serial_write_string(
+            "[BITEOS-INTEGRATED] control thread creation FAILED\n"
+        );
+        return -1;
+    }
+
+    /*
+     * Keep the migration target runnable but below the real workers
+     * and controller. This prevents it from becoming CPU->current
+     * while the controller is testing READY-thread migration.
+     *
+     * Priority 0 = highest, 63 = lowest.
+     */
+    scheduler_integrated_migration_target->priority = 63;
+    scheduler_integrated_migration_target->state = THREAD_BLOCKED;
+
+    if (thread_set_affinity(
+            scheduler_integrated_migration_target,
+            0xFULL
+        ) != 0)
+    {
+        serial_write_string(
+            "[BITEOS-INTEGRATED] migration affinity FAILED\n"
+        );
+        return -1;
+    }
+
+    scheduler_integrated_controller->priority = 0;
+    scheduler_integrated_controller->state = THREAD_READY;
+
+    if (thread_set_affinity(
+            scheduler_integrated_controller,
+            0x1ULL
+        ) != 0)
+    {
+        serial_write_string(
+            "[BITEOS-INTEGRATED] controller affinity FAILED\n"
+        );
+        return -1;
+    }
+
+    for (uint32_t i = 0; i < SCHED_INTEGRATED_WORKER_COUNT; i++)
+    {
+        scheduler_integrated_worker_count[i] = 0;
+
+        if (scheduler_add_thread_cpu(
+                scheduler_integrated_workers[i],
+                i
+            ) != 0)
+        {
+            serial_write_string(
+                "[BITEOS-INTEGRATED] worker placement FAILED\n"
+            );
+            return -1;
+        }
+    }
+
+    if (scheduler_add_thread_cpu(
+            scheduler_integrated_controller,
+            0
+        ) != 0)
+    {
+        serial_write_string(
+            "[BITEOS-INTEGRATED] controller placement FAILED\n"
+        );
+        return -1;
+    }
+
+    scheduler_integrated_wake_count = 0;
+    scheduler_integrated_migration_count = 0;
+    scheduler_integrated_migration_attempts = 0;
+    scheduler_integrated_invariant_failures = 0;
+    scheduler_integrated_started = 0;
+    scheduler_integrated_finished = 0;
+    scheduler_integrated_end_tick = 0;
+
+    serial_write_string(
+        "[BITEOS-INTEGRATED] workload installed on CPU0-CPU3 -> OK\n"
+    );
+
+    return 0;
+}
+
 static int scheduler_self_test_setup(void)
 
 {
@@ -1114,59 +2247,36 @@ static int scheduler_self_test_setup(void)
     }
 
     scheduler_test_a_thread = thread_a;
+    scheduler_test_b_thread = thread_b;
 
     scheduler_rr_threads[0] = thread_c;
-
     scheduler_rr_threads[1] = thread_d;
-
     scheduler_rr_threads[2] = thread_e;
-
     scheduler_rr_threads[3] = thread_f;
 
     thread_a->priority = 0;
-
     thread_b->priority = 0;
-
     thread_c->priority = 0;
-
     thread_d->priority = 0;
-
     thread_e->priority = 0;
-
     thread_f->priority = 0;
 
     /*
-     * C/D/E/F start BLOCKED.
-     * They are activated later by B after the A/B
-     * cross-CPU wake/block test.
+     * A/B/C/D/E/F start BLOCKED.
+     * A and B are activated later after the Real Ring 3 IPC rendezvous test passes.
      */
-
+    thread_a->state = THREAD_BLOCKED;
+    thread_b->state = THREAD_BLOCKED;
     thread_c->state = THREAD_BLOCKED;
-
     thread_d->state = THREAD_BLOCKED;
-
     thread_e->state = THREAD_BLOCKED;
-
     thread_f->state = THREAD_BLOCKED;
 
-    if (scheduler_add_thread_cpu(thread_a, 0) != 0)
-
-        return -1;
-
-    if (scheduler_add_thread_cpu(thread_b, 1) != 0)
-
-        return -1;
-
     serial_write_string(
-
-        "[SCHED] A/B test threads ready\n"
-
+        "[SCHED] A/B test threads created BLOCKED\n"
     );
-
     serial_write_string(
-
         "[SCHED-RR] C/D/E/F created BLOCKED\n"
-
     );
 
     return 0;
@@ -3672,6 +4782,56 @@ test_log_ok(
 );
 
 /*
+ * ========================================================
+ * User Space Foundations
+ * ========================================================
+ */
+
+if (user_space_self_test() != 0)
+{
+    serial_write_string(
+        "USER_SPACE: SELF-TEST FAILED\n"
+    );
+
+    kernel_halt();
+}
+
+test_log_ok(
+    "User space self-test"
+);
+
+if (userspace_boot_test() != 0)
+{
+    serial_write_string(
+        "USER_SPACE: BOOT TEST FAILED\n"
+    );
+
+    kernel_halt();
+}
+
+/*
+ * ========================================================
+ * IPC Subsystem
+ * ========================================================
+ */
+
+ipc_init();
+
+if (ipc_self_test() != 0)
+{
+    serial_write_string(
+        "IPC: SELF-TEST FAILED\n"
+    );
+
+    kernel_halt();
+}
+
+test_log_ok(
+    "IPC self-test"
+);
+
+
+/*
 
  * ========================================================
 
@@ -3684,7 +4844,63 @@ test_log_ok(
 scheduler_init();
 
 /*
+ * ========================================================
+ * Scheduler CPU affinity self-test
+ * ========================================================
+ */
 
+if (scheduler_affinity_self_test() != 0)
+{
+    serial_write_string(
+        "SCHED-AFFINITY: self-test FAILED\n"
+    );
+
+    kernel_halt();
+}
+
+test_log_ok(
+    "Scheduler CPU affinity"
+);
+
+/*
+ * ========================================================
+ * Scheduler thread migration
+ * ========================================================
+ */
+
+if (scheduler_migration_self_test() != 0)
+{
+    serial_write_string(
+        "SCHED-MIGRATION: self-test FAILED\n"
+    );
+
+    kernel_halt();
+}
+
+test_log_ok(
+    "Scheduler thread migration"
+);
+
+/*
+ * ========================================================
+ * Scheduler migration stress
+ * ========================================================
+ */
+
+if (scheduler_migration_stress_self_test() != 0)
+{
+    serial_write_string(
+        "SCHED-MIGRATION-STRESS: self-test FAILED\n"
+    );
+
+    kernel_halt();
+}
+
+test_log_ok(
+    "Scheduler migration stress"
+);
+
+/*
  * ========================================================
 
  * Scheduler test threads
@@ -4013,6 +5229,19 @@ apic_timer_stop();
 apic_timer_start(
     LAPIC_TIMER_TEST_COUNT
 );
+
+/*
+ * ========================================================
+ * Real Ring 3 IPC Rendezvous Test Setup
+ * ========================================================
+ */
+if (ipc_rendezvous_real_setup() != 0)
+{
+    serial_write_string(
+        "[IPC-RENDEZVOUS] setup FAILED\n"
+    );
+    kernel_halt();
+}
 
 smp_scheduler_set_ready();
 serial_write_string(

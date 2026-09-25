@@ -107,4 +107,29 @@ int user_space_destroy(
 int user_space_self_test(void);
 
 
+/*
+ * ============================================================
+ * User Space Ring 3 Boot & Isolation Test
+ * ============================================================
+ */
+
+typedef struct
+{
+    volatile int active;
+    volatile int fault_caught;
+    volatile uint64_t fault_address;
+    volatile uint64_t fault_error_code;
+    volatile uint64_t fault_cs;
+    volatile uint64_t fault_rip;
+
+    uint64_t recovery_rip;
+    uint64_t recovery_rsp;
+
+} userspace_isolation_hook_t;
+
+extern userspace_isolation_hook_t userspace_isolation_hook;
+
+int userspace_boot_test(void);
+
+
 #endif

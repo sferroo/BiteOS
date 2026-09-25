@@ -13,6 +13,12 @@ void serial_write_string(
     const char *str
 );
 
+void serial_write_buffer(
+    const char *buf,
+    uint64_t len
+);
+
+
 /*
  * ============================================================
  * SERIAL LOCKED WRITER

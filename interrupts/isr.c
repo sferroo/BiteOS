@@ -8,7 +8,9 @@
 #include "timer.h"
 #include "keyboard.h"
 #include "scheduler.h"
-
+#include "cpu.h"
+#include "gdt.h"
+#include "user_space.h"
 
 /*
  * ============================================================
@@ -70,82 +72,66 @@ static void log_exception(
         return;
     }
 
+    uint64_t lock_flags =
+        serial_lock_begin();
 
-    serial_write_string(
+    cpu_t *cpu =
+        cpu_current();
+
+    serial_write_string_locked(
         "\n[EXCEPTION] "
     );
-
-    serial_write_string(
+    serial_write_string_locked(
         type
     );
-
-    serial_write_string(
-        "\n"
+    serial_write_string_locked(
+        "\n  CPU    = "
+    );
+    serial_write_u64_locked(
+        cpu != 0 ? cpu->id : 0xFFFFFFFFFFFFFFFFULL
     );
 
-
-    serial_write_string(
-        "  vector = "
+    serial_write_string_locked(
+        "\n  vector = "
     );
-
-    serial_write_hex64(
+    serial_write_hex64_locked(
         frame->vector
     );
 
-    serial_write_string(
-        "\n"
+    serial_write_string_locked(
+        "\n  error  = "
     );
-
-
-    serial_write_string(
-        "  error  = "
-    );
-
-    serial_write_hex64(
+    serial_write_hex64_locked(
         frame->error_code
     );
 
-    serial_write_string(
-        "\n"
+    serial_write_string_locked(
+        "\n  rip    = "
     );
-
-
-    serial_write_string(
-        "  rip    = "
-    );
-
-    serial_write_hex64(
+    serial_write_hex64_locked(
         frame->rip
     );
 
-    serial_write_string(
-        "\n"
+    serial_write_string_locked(
+        "\n  cs     = "
     );
-
-
-    serial_write_string(
-        "  cs     = "
-    );
-
-    serial_write_hex64(
+    serial_write_hex64_locked(
         frame->cs
     );
 
-    serial_write_string(
-        "\n"
+    serial_write_string_locked(
+        "\n  rflags = "
     );
-
-
-    serial_write_string(
-        "  rflags = "
-    );
-
-    serial_write_hex64(
+    serial_write_hex64_locked(
         frame->rflags
     );
 
-    serial_write_string(
+    serial_write_string_locked(
         "\n"
+    );
+
+    serial_lock_end(
+        lock_flags
     );
 }
 
@@ -295,6 +281,43 @@ static void page_fault_handler(
         );
     }
 
+
+    /*
+     * Check if the user space isolation test is currently active
+     * and this fault was provoked from Ring 3 (CPL=3).
+     */
+    if (userspace_isolation_hook.active &&
+        (frame->cs & 3) == 3 &&
+        (frame->error_code & 0x4) != 0)
+    {
+        userspace_isolation_hook.fault_caught = 1;
+        userspace_isolation_hook.fault_address = fault_address;
+        userspace_isolation_hook.fault_error_code = frame->error_code;
+        userspace_isolation_hook.fault_cs = frame->cs;
+        userspace_isolation_hook.fault_rip = frame->rip;
+
+        serial_write_string(
+            "[ISOLATION] CPL=3 kernel memory access blocked -> #PF caught OK\n"
+        );
+
+        /*
+         * Redirect execution on iretq back to the test recovery point
+         * in Ring 0.
+         */
+        extern uint64_t test_recovery_rip;
+        extern uint64_t test_saved_rsp;
+
+        uint64_t *hw_rsp = (uint64_t *)((uintptr_t)&frame->rflags + 8);
+        uint64_t *hw_ss  = (uint64_t *)((uintptr_t)&frame->rflags + 16);
+
+        frame->rip = test_recovery_rip;
+        frame->cs  = KERNEL_CODE_SELECTOR;
+        frame->rflags = 0x2;
+        *hw_rsp = test_saved_rsp;
+        *hw_ss  = KERNEL_DATA_SELECTOR;
+
+        return;
+    }
 
     /*
      * Page faults are currently fatal.
