@@ -1,6 +1,7 @@
 #include "pmm.h"
 #include "multiboot.h"
 #include "serial.h"
+#include "spinlock.h"
 
 /*
  * Page-table frames are currently accessed through the bootstrap identity map.
@@ -21,6 +22,24 @@ static uint64_t reserved_pages;
 static uint64_t total_memory_bytes;
 static uint64_t available_memory_bytes;
 static int pmm_ready;
+
+/*
+ * PMM global lock.
+ *
+ * Protects frame_state_table[] and the accounting counters against
+ * concurrent alloc/free from multiple CPUs (e.g. reaper vs create).
+ *
+ * IRQ-safe (spin_lock_irqsave): the per-CPU reaper runs from the
+ * context-switch path with whatever IF the incoming thread has, and
+ * BiteOS shared allocators follow the same irqsave pattern as
+ * serial/ipc/runqueue. Avoids same-CPU deadlock if an IRQ path ever
+ * needs PMM while the interrupted context holds pmm_lock.
+ *
+ * Lock order (memory subsystem): heap_lock -> as_table_lock ->
+ * vmm_lock -> pmm_lock (never reverse).
+ */
+static spinlock_t pmm_lock = SPINLOCK_INITIALIZER;
+
 
 static uint64_t align_down(uint64_t value)
 {
@@ -347,14 +366,21 @@ uint64_t pmm_alloc_page(void)
     if (!pmm_ready)
         return 0;
 
-    return pmm_alloc_page_from(1);
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    uint64_t page = pmm_alloc_page_from(1);
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return page;
 }
 
 int pmm_free_page(uint64_t address)
 {
     if (!pmm_ready)
         return -1;
-    return pmm_free_page_internal(address, 1);
+
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    int result = pmm_free_page_internal(address, 1);
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return result;
 }
 
 int pmm_reserve_page(uint64_t address)
@@ -363,22 +389,30 @@ int pmm_reserve_page(uint64_t address)
     if (!pmm_ready || address_to_page(address, &page) != 0)
         return -1;
 
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    int result = -1;
     if (frame_state_table[page] == PMM_FRAME_FREE) {
         frame_state_table[page] = PMM_FRAME_RESERVED;
         free_pages--;
         reserved_pages++;
-        return 0;
+        result = 0;
+    } else if (frame_state_table[page] == PMM_FRAME_RESERVED) {
+        result = 0;
     }
-    if (frame_state_table[page] == PMM_FRAME_RESERVED)
-        return 0;
-    return -1;
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return result;
 }
 
 int pmm_is_free(uint64_t address)
 {
     uint64_t page;
-    return pmm_ready && address_to_page(address, &page) == 0 &&
-           frame_state_table[page] == PMM_FRAME_FREE;
+    if (!pmm_ready || address_to_page(address, &page) != 0)
+        return 0;
+
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    int result = frame_state_table[page] == PMM_FRAME_FREE;
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return result;
 }
 
 pmm_frame_state_t pmm_frame_state(uint64_t address)
@@ -386,27 +420,43 @@ pmm_frame_state_t pmm_frame_state(uint64_t address)
     uint64_t page;
     if (!pmm_ready || address_to_page(address, &page) != 0)
         return PMM_FRAME_INVALID;
-    return (pmm_frame_state_t)frame_state_table[page];
+
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    pmm_frame_state_t state = (pmm_frame_state_t)frame_state_table[page];
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return state;
 }
 
 uint64_t pmm_free_page_count(void)
 {
-    return free_pages;
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    uint64_t value = free_pages;
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return value;
 }
 
 uint64_t pmm_total_page_count(void)
 {
-    return total_pages;
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    uint64_t value = total_pages;
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return value;
 }
 
 uint64_t pmm_used_page_count(void)
 {
-    return used_pages;
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    uint64_t value = used_pages;
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return value;
 }
 
 uint64_t pmm_reserved_page_count(void)
 {
-    return reserved_pages;
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    uint64_t value = reserved_pages;
+    spin_unlock_irqrestore(&pmm_lock, flags);
+    return value;
 }
 
 uint64_t pmm_total_memory_bytes(void)
@@ -422,17 +472,26 @@ uint64_t pmm_available_memory_bytes(void)
 
 void pmm_dump_stats(void)
 {
+    uint64_t flags = spin_lock_irqsave(&pmm_lock);
+    uint64_t total_bytes = total_memory_bytes;
+    uint64_t avail_bytes = available_memory_bytes;
+    uint64_t total = total_pages;
+    uint64_t free = free_pages;
+    uint64_t used = used_pages;
+    uint64_t reserved = reserved_pages;
+    spin_unlock_irqrestore(&pmm_lock, flags);
+
     serial_write_string("PMM initialized\nTotal memory: ");
-    serial_write_u64(total_memory_bytes / 1024ULL);
+    serial_write_u64(total_bytes / 1024ULL);
     serial_write_string(" KiB\nAvailable memory: ");
-    serial_write_u64(available_memory_bytes / 1024ULL);
+    serial_write_u64(avail_bytes / 1024ULL);
     serial_write_string(" KiB\nManaged frames: ");
-    serial_write_u64(total_pages);
+    serial_write_u64(total);
     serial_write_string("\nFree frames: ");
-    serial_write_u64(free_pages);
+    serial_write_u64(free);
     serial_write_string("\nUsed frames: ");
-    serial_write_u64(used_pages);
+    serial_write_u64(used);
     serial_write_string("\nReserved frames: ");
-    serial_write_u64(reserved_pages);
+    serial_write_u64(reserved);
     serial_write_string("\n");
 }

@@ -1,6 +1,7 @@
 #include "heap.h"
 #include "pmm.h"
 #include "vmm.h"
+#include "spinlock.h"
 
 /*
  * The bootstrap identity map occupies the first 4 GiB.  The heap must live
@@ -23,6 +24,18 @@ typedef struct heap_block {
 } heap_block_t;
 
 static heap_block_t *first_block;
+
+/*
+ * Heap global lock.
+ *
+ * Protects the bump pointer, freelist and mapped-end watermark.
+ * IRQ-safe for the same reasons as pmm_lock (reaper / SMP callers).
+ *
+ * Ordering: acquire heap_lock BEFORE vmm_lock / pmm_lock. kmalloc may
+ * call vmm_map_page and pmm_alloc_page while holding heap_lock.
+ */
+static spinlock_t heap_lock = SPINLOCK_INITIALIZER;
+
 
 static int map_until(uint64_t address)
 {
@@ -72,17 +85,22 @@ void *kmalloc(uint64_t size)
     if (aligned_size < size)
         return 0;
 
+    uint64_t flags = spin_lock_irqsave(&heap_lock);
+
     for (heap_block_t *block = first_block; block != 0; block = block->next) {
         if (block->is_free && block->size >= aligned_size) {
             block->is_free = 0;
+            spin_unlock_irqrestore(&heap_lock, flags);
             return block + 1;
         }
     }
 
     uint64_t allocation_end = heap_current + sizeof(heap_block_t) + aligned_size;
     if (allocation_end < heap_current || allocation_end > HEAP_START + HEAP_MAX_SIZE ||
-        map_until(allocation_end) != 0)
+        map_until(allocation_end) != 0) {
+        spin_unlock_irqrestore(&heap_lock, flags);
         return 0;
+    }
 
     heap_block_t *block = (heap_block_t *)heap_current;
     block->size = aligned_size;
@@ -100,7 +118,9 @@ void *kmalloc(uint64_t size)
     }
 
     heap_current = allocation_end;
-    return block + 1;
+    void *result = block + 1;
+    spin_unlock_irqrestore(&heap_lock, flags);
+    return result;
 }
 
 void kfree(void *pointer)
@@ -108,10 +128,12 @@ void kfree(void *pointer)
     if (pointer == 0)
         return;
 
+    uint64_t flags = spin_lock_irqsave(&heap_lock);
     for (heap_block_t *block = first_block; block != 0; block = block->next) {
         if (block + 1 == pointer) {
             block->is_free = 1;
-            return;
+            break;
         }
     }
+    spin_unlock_irqrestore(&heap_lock, flags);
 }

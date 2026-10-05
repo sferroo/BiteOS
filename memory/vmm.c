@@ -3,6 +3,7 @@
 #include "vmm.h"
 #include "pmm.h"
 #include "serial.h"
+#include "spinlock.h"
 
 
 /*
@@ -32,6 +33,23 @@ static uint64_t kernel_pml4_physical;
 static int direct_map_ready;
 
 static uint64_t owned_table_count;
+
+/*
+ * VMM global lock.
+ *
+ * Serializes page-table walks/mutations that touch shared kernel
+ * tables, owned_table_count, and concurrent map/unmap of the same
+ * PML4 (heap growth, kstack map/unmap, address_space create/teardown
+ * via the reaper).
+ *
+ * IRQ-safe: same rationale as pmm_lock (context-switch reaper / SMP).
+ *
+ * Ordering: heap_lock -> as_table_lock -> vmm_lock -> pmm_lock.
+ * allocate_table()/release_table() call PMM while the caller already
+ * holds vmm_lock; PMM never takes vmm_lock.
+ */
+static spinlock_t vmm_lock = SPINLOCK_INITIALIZER;
+
 
 
 /*
@@ -478,7 +496,7 @@ static int table_is_empty(uint64_t *table)
  * ============================================================
  */
 
-int vmm_map_page_in_space(
+static int vmm_map_page_in_space_unlocked(
     uint64_t pml4_physical,
     uint64_t virtual_address,
     uint64_t physical_address,
@@ -584,6 +602,30 @@ int vmm_map_page_in_space(
 }
 
 
+
+int vmm_map_page_in_space(
+    uint64_t pml4_physical,
+    uint64_t virtual_address,
+    uint64_t physical_address,
+    uint64_t flags
+)
+{
+    uint64_t irq_flags =
+        spin_lock_irqsave(&vmm_lock);
+
+    int result =
+        vmm_map_page_in_space_unlocked(
+            pml4_physical,
+            virtual_address,
+            physical_address,
+            flags
+        );
+
+    spin_unlock_irqrestore(&vmm_lock, irq_flags);
+    return result;
+}
+
+
 /*
  * ============================================================
  * Map page in current address space
@@ -602,8 +644,11 @@ int vmm_map_page(
     if (current_pml4 == 0)
         return -1;
 
+    uint64_t irq_flags =
+        spin_lock_irqsave(&vmm_lock);
+
     int result =
-        vmm_map_page_in_space(
+        vmm_map_page_in_space_unlocked(
             current_pml4,
             virtual_address,
             physical_address,
@@ -615,6 +660,7 @@ int vmm_map_page(
         invalidate_page(virtual_address);
     }
 
+    spin_unlock_irqrestore(&vmm_lock, irq_flags);
     return result;
 }
 
@@ -625,7 +671,7 @@ int vmm_map_page(
  * ============================================================
  */
 
-int vmm_unmap_page_in_space(
+static int vmm_unmap_page_in_space_unlocked(
     uint64_t pml4_physical,
     uint64_t virtual_address
 )
@@ -864,6 +910,26 @@ int vmm_unmap_page_in_space(
 }
 
 
+
+int vmm_unmap_page_in_space(
+    uint64_t pml4_physical,
+    uint64_t virtual_address
+)
+{
+    uint64_t irq_flags =
+        spin_lock_irqsave(&vmm_lock);
+
+    int result =
+        vmm_unmap_page_in_space_unlocked(
+            pml4_physical,
+            virtual_address
+        );
+
+    spin_unlock_irqrestore(&vmm_lock, irq_flags);
+    return result;
+}
+
+
 /*
  * ============================================================
  * Unmap current address space
@@ -878,10 +944,17 @@ int vmm_unmap_page(uint64_t virtual_address)
     if (current_pml4 == 0)
         return -1;
 
-    return vmm_unmap_page_in_space(
-        current_pml4,
-        virtual_address
-    );
+    uint64_t irq_flags =
+        spin_lock_irqsave(&vmm_lock);
+
+    int result =
+        vmm_unmap_page_in_space_unlocked(
+            current_pml4,
+            virtual_address
+        );
+
+    spin_unlock_irqrestore(&vmm_lock, irq_flags);
+    return result;
 }
 
 
@@ -897,8 +970,11 @@ int vmm_map_kernel_page(
     uint64_t flags
 )
 {
+    uint64_t irq_flags =
+        spin_lock_irqsave(&vmm_lock);
+
     int result =
-        vmm_map_page_in_space(
+        vmm_map_page_in_space_unlocked(
             kernel_pml4_physical,
             virtual_address,
             physical_address,
@@ -913,6 +989,7 @@ int vmm_map_kernel_page(
         );
     }
 
+    spin_unlock_irqrestore(&vmm_lock, irq_flags);
     return result;
 }
 
@@ -930,6 +1007,9 @@ int vmm_unmap_kernel_page(
         return -1;
     }
 
+    uint64_t irq_flags =
+        spin_lock_irqsave(&vmm_lock);
+
     uint64_t *page_entry =
         get_page_entry_from_pml4(
             pml4,
@@ -940,6 +1020,7 @@ int vmm_unmap_kernel_page(
     if (page_entry == 0 ||
         !(*page_entry & VMM_PAGE_PRESENT))
     {
+        spin_unlock_irqrestore(&vmm_lock, irq_flags);
         return -1;
     }
 
@@ -956,6 +1037,7 @@ int vmm_unmap_kernel_page(
         );
     }
 
+    spin_unlock_irqrestore(&vmm_lock, irq_flags);
     return 0;
 }
 
@@ -974,6 +1056,9 @@ int vmm_share_kernel_mapping(
     if (pml4_physical == 0)
         return -1;
 
+    uint64_t irq_flags =
+        spin_lock_irqsave(&vmm_lock);
+
     uint64_t pml4_index =
         (virtual_address >> 39) & 0x1FFULL;
 
@@ -981,7 +1066,10 @@ int vmm_share_kernel_mapping(
         pml4[pml4_index];
 
     if (!(kernel_entry & VMM_PAGE_PRESENT))
+    {
+        spin_unlock_irqrestore(&vmm_lock, irq_flags);
         return -1;
+    }
 
     uint64_t *target_pml4 =
         pml4_from_physical(
@@ -989,7 +1077,10 @@ int vmm_share_kernel_mapping(
         );
 
     if (target_pml4 == 0)
+    {
+        spin_unlock_irqrestore(&vmm_lock, irq_flags);
         return -1;
+    }
 
     uint64_t target_entry =
         target_pml4[pml4_index];
@@ -1002,12 +1093,14 @@ int vmm_share_kernel_mapping(
         (target_entry & software_mask) !=
         (kernel_entry & software_mask))
     {
+        spin_unlock_irqrestore(&vmm_lock, irq_flags);
         return -1;
     }
 
     target_pml4[pml4_index] =
         kernel_entry;
 
+    spin_unlock_irqrestore(&vmm_lock, irq_flags);
     return 0;
 }
 
@@ -1018,7 +1111,7 @@ int vmm_share_kernel_mapping(
  * ============================================================
  */
 
-uint64_t vmm_virt_to_phys_in_space(
+static uint64_t vmm_virt_to_phys_in_space_unlocked(
     uint64_t pml4_physical,
     uint64_t virtual_address
 )
@@ -1179,6 +1272,24 @@ uint64_t vmm_virt_to_phys_in_space(
         (virtual_address &
          (VMM_PAGE_SIZE_4K - 1ULL));
 }
+uint64_t vmm_virt_to_phys_in_space(
+    uint64_t pml4_physical,
+    uint64_t virtual_address
+)
+{
+    uint64_t irq_flags =
+        spin_lock_irqsave(&vmm_lock);
+
+    uint64_t result =
+        vmm_virt_to_phys_in_space_unlocked(
+            pml4_physical,
+            virtual_address
+        );
+
+    spin_unlock_irqrestore(&vmm_lock, irq_flags);
+    return result;
+}
+
 
 
 /*
@@ -1218,7 +1329,7 @@ uint64_t vmm_virt_to_phys(
  * ============================================================
  */
 
-uint64_t vmm_get_page_flags_in_space(
+static uint64_t vmm_get_page_flags_in_space_unlocked(
     uint64_t pml4_physical,
     uint64_t virtual_address
 )
@@ -1372,6 +1483,24 @@ uint64_t vmm_get_page_flags_in_space(
             VMM_PAGE_NX
         );
 }
+uint64_t vmm_get_page_flags_in_space(
+    uint64_t pml4_physical,
+    uint64_t virtual_address
+)
+{
+    uint64_t irq_flags =
+        spin_lock_irqsave(&vmm_lock);
+
+    uint64_t result =
+        vmm_get_page_flags_in_space_unlocked(
+            pml4_physical,
+            virtual_address
+        );
+
+    spin_unlock_irqrestore(&vmm_lock, irq_flags);
+    return result;
+}
+
 
 
 /*

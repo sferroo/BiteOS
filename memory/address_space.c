@@ -60,6 +60,25 @@ static uint8_t space_used[
     ADDRESS_SPACE_MAX
 ];
 
+/*
+ * Address-space descriptor table lock.
+ *
+ * Protects spaces[] / space_used[] claim and release against the
+ * SMP reaper (address_space_destroy -> pmm_free) racing process
+ * create (address_space_create).
+ *
+ * IRQ-safe. Held only across slot claim/release — not across the
+ * long reclaim/walk (that path already uses as_validate_lock and
+ * then PMM/VMM locks).
+ *
+ * Ordering: heap_lock -> as_table_lock -> vmm_lock -> pmm_lock.
+ * as_validate_lock is independent of as_table_lock; never acquire
+ * as_table_lock while holding as_validate_lock (destroy releases
+ * the slot only after reclaim returns).
+ */
+static spinlock_t as_table_lock = SPINLOCK_INITIALIZER;
+
+
 
 /*
  * ============================================================
@@ -228,8 +247,11 @@ address_space_t *address_space_create(void)
     uint64_t slot;
 
     /*
-     * Find free descriptor.
+     * Claim a free descriptor under as_table_lock before any
+     * PMM/VMM work so two CPUs cannot pick the same slot.
      */
+    uint64_t table_flags =
+        spin_lock_irqsave(&as_table_lock);
 
     for (slot = 0;
          slot < ADDRESS_SPACE_MAX;
@@ -241,11 +263,20 @@ address_space_t *address_space_create(void)
 
     if (slot >= ADDRESS_SPACE_MAX)
     {
+        spin_unlock_irqrestore(&as_table_lock, table_flags);
+
         serial_write_string(
             "AS: address-space limit reached\n");
 
         return 0;
     }
+
+    space_used[slot] = 1;
+    spaces[slot].pml4_physical = 0;
+    spaces[slot].state = ADDRESS_SPACE_STATE_ACTIVE;
+    spaces[slot].flags = 0;
+
+    spin_unlock_irqrestore(&as_table_lock, table_flags);
 
 
     /*
@@ -257,6 +288,10 @@ address_space_t *address_space_create(void)
 
     if (pml4_physical == 0)
     {
+        table_flags = spin_lock_irqsave(&as_table_lock);
+        space_used[slot] = 0;
+        spin_unlock_irqrestore(&as_table_lock, table_flags);
+
         serial_write_string(
             "AS: PML4 allocation FAILED\n");
 
@@ -272,6 +307,10 @@ address_space_t *address_space_create(void)
     {
         pmm_free_page(
             pml4_physical);
+
+        table_flags = spin_lock_irqsave(&as_table_lock);
+        space_used[slot] = 0;
+        spin_unlock_irqrestore(&as_table_lock, table_flags);
 
         return 0;
     }
@@ -295,6 +334,10 @@ address_space_t *address_space_create(void)
         pmm_free_page(
             pml4_physical);
 
+        table_flags = spin_lock_irqsave(&as_table_lock);
+        space_used[slot] = 0;
+        spin_unlock_irqrestore(&as_table_lock, table_flags);
+
         serial_write_string(
             "AS: kernel mapping copy FAILED\n");
 
@@ -303,8 +346,8 @@ address_space_t *address_space_create(void)
 
 
     /*
-     * Register descriptor before installing the explicit
-     * low-half kernel mapping.
+     * Publish PML4 on the already-claimed descriptor before
+     * installing the explicit low-half kernel mapping.
      */
 
     spaces[slot].pml4_physical =
@@ -331,14 +374,15 @@ address_space_t *address_space_create(void)
         pmm_free_page(
             pml4_physical);
 
+        table_flags = spin_lock_irqsave(&as_table_lock);
+        space_used[slot] = 0;
+        spin_unlock_irqrestore(&as_table_lock, table_flags);
+
         serial_write_string(
             "AS: kernel low mapping FAILED\n");
 
         return 0;
     }
-
-
-    space_used[slot] = 1;
 
 
     serial_write_string(
@@ -926,20 +970,27 @@ int address_space_destroy(
     /*
      * 3. Release descriptor only after reclaim & PML4 free succeed.
      */
-    for (uint64_t i = 0;
-         i < ADDRESS_SPACE_MAX;
-         i++)
     {
-        if (&spaces[i] == space)
-        {
-            space_used[i] = 0;
-            break;
-        }
-    }
+        uint64_t table_flags =
+            spin_lock_irqsave(&as_table_lock);
 
-    space->pml4_physical = 0;
-    space->state = ADDRESS_SPACE_STATE_ACTIVE;
-    space->flags = 0;
+        for (uint64_t i = 0;
+             i < ADDRESS_SPACE_MAX;
+             i++)
+        {
+            if (&spaces[i] == space)
+            {
+                space_used[i] = 0;
+                break;
+            }
+        }
+
+        space->pml4_physical = 0;
+        space->state = ADDRESS_SPACE_STATE_ACTIVE;
+        space->flags = 0;
+
+        spin_unlock_irqrestore(&as_table_lock, table_flags);
+    }
 
     return ADDRESS_SPACE_DESTROY_OK;
 }
