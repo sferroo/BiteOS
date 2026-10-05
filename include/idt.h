@@ -9,6 +9,12 @@
 
 #define IDT_VECTOR_LAPIC_TIMER 48U
 
+/*
+ * Inter-CPU TLB shootdown (LAPIC Fixed IPI).
+ * Closes the 5fa6a55 local-only invlpg residual.
+ */
+#define IDT_VECTOR_TLB_SHOOTDOWN 49U
+
 
 /*
  * Initialize BSP IDT.

@@ -61,6 +61,13 @@ typedef struct
     uint64_t lapic_ticks;
     uint8_t lapic_timer_test_mode;
 
+    /*
+     * Set after this CPU executes STI and can ACK Fixed IPIs
+     * (TLB shootdown). Cleared at registration; APs stay 0
+     * until ap_entry() enables interrupts.
+     */
+    uint8_t accepts_tlb_ipi;
+
 } cpu_t;
 
 
@@ -202,6 +209,13 @@ uint64_t cpu_count(void);
  */
 
 uint64_t cpu_online_count(void);
+
+
+/**
+ * Mark the executing CPU ready to ACK TLB shootdown Fixed IPIs.
+ * Call once after that CPU's STI.
+ */
+void cpu_enable_tlb_ipi(void);
 
 
 /**

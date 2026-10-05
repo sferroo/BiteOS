@@ -10,6 +10,7 @@
 #include "pmm.h"
 #include "serial.h"
 #include "spinlock.h"
+#include "tlb.h"
 
 
 /*
@@ -78,15 +79,16 @@ static uint64_t get_current_cr3(void)
 
 
 /*
- * Local TLB shootdown only (invlpg on this CPU).
+ * Local INVLPG only.
  *
- * FIXME(SMP): BiteOS does not yet send TLB shootdown IPIs.
- * Kernel higher-half mappings are shared across every process
- * PML4; unmapping a kernel page therefore leaves stale TLB
- * entries on remote CPUs until those CPUs naturally context-
- * switch or the page is touched after a full CR3 reload.
- * Until an ICR Fixed/NMI shootdown path exists, callers must
- * treat kernel unmap as "local invalidate + remote deferred".
+ * Inter-CPU shootdown lives in tlb_shootdown_page() (Fixed IPI
+ * vector 49 + ACK). That closes the 5fa6a55 residual: shared
+ * higher-half PTE invalidation must flush remote TLBs before
+ * the backing page may be reused.
+ *
+ * Call tlb_shootdown_page() only AFTER releasing vmm_lock so a
+ * remote CPU spinning on vmm_lock with IRQs off can still make
+ * progress and ACK the IPI.
  */
 static void invalidate_page(uint64_t virtual_address)
 {
@@ -913,15 +915,10 @@ static int vmm_unmap_page_in_space_unlocked(
 
 
     /*
-     * ========================================================
-     * TLB invalidation
-     * ========================================================
+     * TLB invalidation is performed by the locked wrappers
+     * via tlb_shootdown_page() after vmm_lock is released
+     * (5fa6a55 residual closed).
      */
-
-    if (get_current_cr3() == pml4_physical)
-    {
-        invalidate_page(virtual_address);
-    }
 
     return 0;
 }
@@ -943,6 +940,17 @@ int vmm_unmap_page_in_space(
         );
 
     spin_unlock_irqrestore(&vmm_lock, irq_flags);
+
+    /*
+     * Shootdown after vmm_lock release (5fa6a55).
+     */
+    if (result == 0)
+    {
+        tlb_shootdown_page(
+            virtual_address
+        );
+    }
+
     return result;
 }
 
@@ -971,6 +979,14 @@ int vmm_unmap_page(uint64_t virtual_address)
         );
 
     spin_unlock_irqrestore(&vmm_lock, irq_flags);
+
+    if (result == 0)
+    {
+        tlb_shootdown_page(
+            virtual_address
+        );
+    }
+
     return result;
 }
 
@@ -1001,7 +1017,8 @@ int vmm_map_kernel_page(
     /*
      * Shared higher-half: this CPU may be on a process CR3 that
      * still walks the same kernel PTEs. Always invlpg locally.
-     * Remote CPUs: see invalidate_page FIXME (no IPI yet).
+     * New present mappings do not require remote shootdown;
+     * absence of a TLB entry causes a walk that sees the PTE.
      */
     if (result == 0)
     {
@@ -1051,15 +1068,18 @@ int vmm_unmap_kernel_page(
      */
     *page_entry = 0;
 
+    spin_unlock_irqrestore(&vmm_lock, irq_flags);
+
     /*
-     * Shared higher-half: invlpg locally even when CR3 is a
-     * process space. Remote shootdown not implemented (FIXME).
+     * Shared higher-half: INVLPG on every online CPU before
+     * the caller may free/reuse the backing frame.
+     *
+     * Closes the 5fa6a55 residual (was local-only invlpg).
      */
-    invalidate_page(
+    tlb_shootdown_page(
         virtual_address
     );
 
-    spin_unlock_irqrestore(&vmm_lock, irq_flags);
     return 0;
 }
 

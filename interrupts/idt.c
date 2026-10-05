@@ -129,6 +129,8 @@ extern void irq15();
 
 extern void lapic_timer_irq();
 
+extern void tlb_shootdown_irq(void);
+
 /*
  * Syscall handler (Vector 0x80)
  */
@@ -341,6 +343,22 @@ int idt_init_cpu(
         idt,
         IDT_VECTOR_LAPIC_TIMER,
         (uint64_t)lapic_timer_irq,
+        KERNEL_CODE_SELECTOR,
+        0,
+        GATE_PRESENT_INT64
+    );
+
+
+    /*
+     * ========================================================
+     * TLB shootdown IPI (vector 49)
+     * ========================================================
+     */
+
+    idt_set_gate(
+        idt,
+        IDT_VECTOR_TLB_SHOOTDOWN,
+        (uint64_t)tlb_shootdown_irq,
         KERNEL_CODE_SELECTOR,
         0,
         GATE_PRESENT_INT64

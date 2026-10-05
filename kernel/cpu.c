@@ -160,6 +160,12 @@ void cpu_init(void)
         cpus[i].idle_ticks = 0;
 
         cpus[i].busy_ticks = 0;
+
+        cpus[i].lapic_ticks = 0;
+
+        cpus[i].lapic_timer_test_mode = 0;
+
+        cpus[i].accepts_tlb_ipi = 0;
     }
 
 
@@ -427,6 +433,12 @@ int cpu_register(
 
     cpus[id].busy_ticks = 0;
 
+    cpus[id].lapic_ticks = 0;
+
+    cpus[id].lapic_timer_test_mode = 0;
+
+    cpus[id].accepts_tlb_ipi = 0;
+
 
     ++registered_cpu_count;
 
@@ -644,6 +656,32 @@ uint64_t cpu_count(void)
  * Online CPU count
  * ============================================================
  */
+
+
+/*
+ * ============================================================
+ * TLB IPI readiness
+ * ============================================================
+ *
+ * Publish that THIS CPU has executed STI and can service
+ * Fixed-delivery TLB shootdown IPIs.
+ *
+ * Must be called on the CPU being marked, after STI.
+ */
+
+void cpu_enable_tlb_ipi(void)
+{
+    cpu_t *cpu =
+        cpu_current();
+
+    if (cpu == 0)
+        return;
+
+    cpu->accepts_tlb_ipi = 1;
+
+    __sync_synchronize();
+}
+
 
 uint64_t cpu_online_count(void)
 {

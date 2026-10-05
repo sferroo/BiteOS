@@ -5098,6 +5098,8 @@ __asm__ __volatile__(
 
 );
 
+cpu_enable_tlb_ipi();
+
 #if BITEOS_SELFTEST
 /*
 

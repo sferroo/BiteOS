@@ -1061,6 +1061,72 @@ int apic_send_sipi(
  * ============================================================
  */
 
+/*
+ * ============================================================
+ * Send Fixed IPI
+ * ============================================================
+ *
+ * Edge-triggered Fixed delivery to a physical APIC ID.
+ *
+ * Used by TLB shootdown (vector 49). Same ICR MMIO path as
+ * INIT/SIPI — no IOAPIC.
+ *
+ * ============================================================
+ */
+
+int apic_send_ipi(
+    uint32_t apic_id,
+    uint8_t vector
+)
+{
+    uint32_t local_apic_id;
+
+    if (!apic_info.mmio_mapped)
+    {
+        return -1;
+    }
+
+    /*
+     * Never Fixed-IPI the Local APIC of THIS CPU.
+     * apic_info.apic_id is BSP-centric; read the CPU-local ID.
+     */
+    local_apic_id =
+        apic_read(LAPIC_REG_ID) >> 24;
+
+    if (apic_id == local_apic_id)
+    {
+        return -1;
+    }
+
+    /*
+     * Vectors 0..31 are exceptions; reject them.
+     */
+    if (vector < 32U)
+    {
+        return -1;
+    }
+
+    if (apic_wait_icr_idle() != 0)
+    {
+        return -1;
+    }
+
+    apic_write(
+        LAPIC_REG_ICR_HIGH,
+        apic_id << 24
+    );
+
+    apic_write(
+        LAPIC_REG_ICR_LOW,
+        LAPIC_ICR_DELIVERY_FIXED |
+        LAPIC_ICR_DEST_PHYSICAL |
+        (uint32_t)vector
+    );
+
+    return apic_wait_icr_idle();
+}
+
+
 int ap_start_cpu(
     uint32_t apic_id,
     uint8_t vector

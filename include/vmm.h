@@ -93,7 +93,7 @@ int vmm_map_kernel_page(
 
 /*
  * Unmaps a shared higher-half kernel page.
- * Local invlpg only — no SMP TLB shootdown IPI yet.
+ * Performs ACK'd inter-CPU INVLPG shootdown (closes 5fa6a55).
  */
 int vmm_unmap_kernel_page(
     uint64_t virtual_address

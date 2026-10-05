@@ -131,12 +131,26 @@ lapic_timer_irq:
 
 
 ; ============================================================
+; TLB shootdown IPI
+; Vector 49 / 0x31
+; ============================================================
+
+global tlb_shootdown_irq
+
+tlb_shootdown_irq:
+    push qword 0
+    push qword 49
+    jmp tlb_shootdown_common_stub
+
+
+; ============================================================
 ; External functions
 ; ============================================================
 
 extern isr_handler
 extern irq_handler
 extern lapic_timer_handler
+extern tlb_shootdown_interrupt
 extern scheduler_tick
 extern context_switch_from_irq
 
@@ -326,6 +340,28 @@ lapic_timer_common_stub:
     POPALL
 
     ; Remove vector + error_code.
+    add rsp, 16
+    iretq
+
+
+; ============================================================
+; TLB shootdown dispatcher
+; ============================================================
+;
+; No context switch. INVLPG + ACK + EOI only.
+;
+
+tlb_shootdown_common_stub:
+    PUSHALL
+    cld
+
+    mov rdi, rsp
+    mov r12, rsp
+    and rsp, -16
+    call tlb_shootdown_interrupt
+
+    mov rsp, r12
+    POPALL
     add rsp, 16
     iretq
 

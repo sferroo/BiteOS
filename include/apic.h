@@ -100,6 +100,7 @@
  *   - future inter-processor interrupts
  */
 
+#define LAPIC_ICR_DELIVERY_FIXED   (0U << 8)
 #define LAPIC_ICR_DELIVERY_INIT    (5U << 8)
 #define LAPIC_ICR_DELIVERY_STARTUP (6U << 8)
 
@@ -271,6 +272,18 @@ int apic_send_sipi(
  * calling the AP C entry point.
  */
 int ap_start_cpu(
+    uint32_t apic_id,
+    uint8_t vector
+);
+
+
+/*
+ * Send a Fixed-delivery IPI to a physical APIC ID.
+ *
+ * Used by TLB shootdown (and future SMP IPIs). LAPIC ICR only —
+ * no IOAPIC required. Vector must be an installed IDT gate.
+ */
+int apic_send_ipi(
     uint32_t apic_id,
     uint8_t vector
 );

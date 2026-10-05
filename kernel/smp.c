@@ -565,6 +565,11 @@ void ap_entry(void)
         "sti"
     );
 
+    /*
+     * Fixed TLB shootdown IPIs are safe to deliver now.
+     */
+    cpu_enable_tlb_ipi();
+
     serial_write_string(
         "[AP] STI returned\n"
     );
