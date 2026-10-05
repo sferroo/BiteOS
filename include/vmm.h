@@ -91,6 +91,10 @@ int vmm_map_kernel_page(
     uint64_t flags
 );
 
+/*
+ * Unmaps a shared higher-half kernel page.
+ * Local invlpg only — no SMP TLB shootdown IPI yet.
+ */
 int vmm_unmap_kernel_page(
     uint64_t virtual_address
 );

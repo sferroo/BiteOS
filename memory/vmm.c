@@ -77,6 +77,17 @@ static uint64_t get_current_cr3(void)
 }
 
 
+/*
+ * Local TLB shootdown only (invlpg on this CPU).
+ *
+ * FIXME(SMP): BiteOS does not yet send TLB shootdown IPIs.
+ * Kernel higher-half mappings are shared across every process
+ * PML4; unmapping a kernel page therefore leaves stale TLB
+ * entries on remote CPUs until those CPUs naturally context-
+ * switch or the page is touched after a full CR3 reload.
+ * Until an ICR Fixed/NMI shootdown path exists, callers must
+ * treat kernel unmap as "local invalidate + remote deferred".
+ */
 static void invalidate_page(uint64_t virtual_address)
 {
     __asm__ __volatile__(
@@ -987,8 +998,12 @@ int vmm_map_kernel_page(
             flags
         );
 
-    if (result == 0 &&
-        get_current_cr3() == kernel_pml4_physical)
+    /*
+     * Shared higher-half: this CPU may be on a process CR3 that
+     * still walks the same kernel PTEs. Always invlpg locally.
+     * Remote CPUs: see invalidate_page FIXME (no IPI yet).
+     */
+    if (result == 0)
     {
         invalidate_page(
             virtual_address
@@ -1036,12 +1051,13 @@ int vmm_unmap_kernel_page(
      */
     *page_entry = 0;
 
-    if (get_current_cr3() == kernel_pml4_physical)
-    {
-        invalidate_page(
-            virtual_address
-        );
-    }
+    /*
+     * Shared higher-half: invlpg locally even when CR3 is a
+     * process space. Remote shootdown not implemented (FIXME).
+     */
+    invalidate_page(
+        virtual_address
+    );
 
     spin_unlock_irqrestore(&vmm_lock, irq_flags);
     return 0;
