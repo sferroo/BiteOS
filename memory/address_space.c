@@ -25,7 +25,13 @@
 #define ADDRESS_SPACE_PAGE_MASK \
     0x000FFFFFFFFFF000ULL
 
-#define ADDRESS_SPACE_MAX 32ULL
+#define ADDRESS_SPACE_MAX 256ULL
+/*
+ * Slot pool for user address spaces. Keep in lockstep with
+ * PROCESS_MAX (and THREAD_MAX): each process owns one AS.
+ * Was 32 — INTEGRATED on -smp16 exhausted the table after
+ * permanent idle spaces + harness leftovers (BH verify-28f1759).
+ */
 
 /*
  * Minimal kernel low-half mapping.
