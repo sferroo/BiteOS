@@ -1113,6 +1113,59 @@ int vmm_share_kernel_mapping(
 
 /*
  * ============================================================
+ * Copy kernel higher-half into a process PML4
+ * ============================================================
+ *
+ * Higher-half PML4 slots are shared pointers into kernel
+ * page-table trees. Copy them atomically under vmm_lock so a
+ * concurrent vmm_map_kernel_page / direct-map install cannot
+ * race with address_space_create.
+ *
+ * ============================================================
+ */
+
+int vmm_copy_kernel_higher_half(
+    uint64_t dest_pml4_physical
+)
+{
+    if (dest_pml4_physical == 0)
+        return -1;
+
+    uint64_t irq_flags =
+        spin_lock_irqsave(&vmm_lock);
+
+    if (pml4 == 0 || kernel_pml4_physical == 0)
+    {
+        spin_unlock_irqrestore(&vmm_lock, irq_flags);
+        return -1;
+    }
+
+    uint64_t *dest_pml4 =
+        pml4_from_physical(
+            dest_pml4_physical
+        );
+
+    if (dest_pml4 == 0)
+    {
+        spin_unlock_irqrestore(&vmm_lock, irq_flags);
+        return -1;
+    }
+
+    for (uint64_t index = 256;
+         index < VMM_TABLE_ENTRIES;
+         index++)
+    {
+        dest_pml4[index] =
+            pml4[index];
+    }
+
+    spin_unlock_irqrestore(&vmm_lock, irq_flags);
+    return 0;
+}
+
+
+/*
+ * ============================================================
  * Virtual -> Physical
  * ============================================================
  */

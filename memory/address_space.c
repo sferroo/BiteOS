@@ -182,36 +182,15 @@ static int is_valid_physical(
  */
 
 static int copy_kernel_mappings(
-    uint64_t *destination)
+    uint64_t dest_pml4_physical)
 {
-    if (destination == 0)
-        return -1;
-
-    uint64_t current_pml4_physical =
-        get_current_cr3();
-
-    uint64_t *current_pml4 =
-        table_from_physical(
-            current_pml4_physical);
-
-    if (current_pml4 == 0)
-        return -1;
-
     /*
-     * Higher half:
-     *
-     * PML4 entries 256-511.
+     * Higher-half PML4 slots are owned by VMM. Copy under
+     * vmm_lock via the dedicated helper so create cannot race
+     * with concurrent kernel map/unmap on another CPU.
      */
-
-    for (uint64_t index = 256;
-         index < ADDRESS_SPACE_ENTRIES;
-         index++)
-    {
-        destination[index] =
-            current_pml4[index];
-    }
-
-    return 0;
+    return vmm_copy_kernel_higher_half(
+        dest_pml4_physical);
 }
 
 
@@ -353,7 +332,7 @@ address_space_t *address_space_create(void)
      */
 
     if (copy_kernel_mappings(
-            new_pml4) != 0)
+            pml4_physical) != 0)
     {
         pmm_free_page(
             pml4_physical);

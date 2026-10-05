@@ -100,6 +100,16 @@ int vmm_share_kernel_mapping(
     uint64_t virtual_address
 );
 
+/*
+ * Copy higher-half PML4 entries (256-511) from the kernel
+ * page tables into a newly allocated process PML4.
+ * Must run under vmm_lock so concurrent kernel map/unmap
+ * cannot tear the shared slot pointers.
+ */
+int vmm_copy_kernel_higher_half(
+    uint64_t dest_pml4_physical
+);
+
 uint64_t vmm_virt_to_phys(
     uint64_t virtual_address
 );
