@@ -847,8 +847,12 @@ int address_space_reclaim_user(
      * Each present leaf PTE is cleared and flushed with
      * tlb_shootdown_page() before pmm_free_page(), matching the
      * VMM unmap order (unlock/clear → shootdown → reuse).
-     * Intermediate PD/PT/PDPT frames are freed only after all
-     * descendant leaves have been shot down.
+     * Intermediate PT/PD/PDPT frames are freed only after all
+     * descendant leaves have been shot down, and only after the
+     * parent PDE/PDPTE/PML4E is cleared (clear-parent-before-free,
+     * matching vmm_unmap_page_in_space_unlocked + release_table).
+     * Tables are reached via HHDM, never mapped in the user half,
+     * so no extra shootdown is needed for the table frames.
      */
 
     uint64_t *root_pml4 = table_from_physical(space->pml4_physical);
@@ -930,37 +934,37 @@ int address_space_reclaim_user(
                     }
                 }
 
-                /* PT table entries all processed: free PT frame */
+                /* PT entries all processed: unlink from PD, then free PT frame */
+                pd[pd_idx] = 0;
+
                 if (pmm_free_page(pt_phys) != 0)
                 {
                     space->state = ADDRESS_SPACE_STATE_CORRUPT;
                     serial_write_string("AS: reclaim_user PT table free FAILED - space marked CORRUPT\n");
                     return -2;
                 }
-
-                pd[pd_idx] = 0;
             }
 
-            /* PD table entries all processed: free PD frame */
+            /* PD entries all processed: unlink from PDPT, then free PD frame */
+            pdpt[pdpt_idx] = 0;
+
             if (pmm_free_page(pd_phys) != 0)
             {
                 space->state = ADDRESS_SPACE_STATE_CORRUPT;
                 serial_write_string("AS: reclaim_user PD table free FAILED - space marked CORRUPT\n");
                 return -2;
             }
-
-            pdpt[pdpt_idx] = 0;
         }
 
-        /* PDPT table entries all processed: free PDPT frame */
+        /* PDPT entries all processed: unlink from PML4, then free PDPT frame */
+        root_pml4[pml4_idx] = 0;
+
         if (pmm_free_page(pdpt_phys) != 0)
         {
             space->state = ADDRESS_SPACE_STATE_CORRUPT;
             serial_write_string("AS: reclaim_user PDPT table free FAILED - space marked CORRUPT\n");
             return -2;
         }
-
-        root_pml4[pml4_idx] = 0;
     }
 
     return 0;
