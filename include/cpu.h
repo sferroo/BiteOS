@@ -47,6 +47,7 @@ typedef struct
 
     thread_t *current;
     thread_t *idle;
+    thread_t *thread_to_reap;
 
     runqueue_t runqueue;
     spinlock_t runqueue_lock;

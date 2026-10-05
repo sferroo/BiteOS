@@ -145,6 +145,8 @@ void cpu_init(void)
 
         cpus[i].idle = 0;
 
+        cpus[i].thread_to_reap = 0;
+
         runqueue_init(
             &cpus[i].runqueue
         );

@@ -1,10 +1,16 @@
 BITS 64
 
 global context_switch_from_irq
+extern scheduler_reap_zombie
 
 context_switch_from_irq:
     mov rsp, rdi
     mov cr3, rdx
+
+    mov r12, rdi
+    and rsp, -16
+    call scheduler_reap_zombie
+    mov rsp, r12
 
     pop rax
     pop rbx

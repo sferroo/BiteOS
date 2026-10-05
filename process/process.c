@@ -57,6 +57,15 @@ void process_init(void)
 
         process_table[i].entry_point =
             0;
+
+        process_table[i].exit_code =
+            0;
+
+        process_table[i].thread_count =
+            0;
+
+        process_table[i].exit_code_set =
+            0;
     }
 
 
@@ -225,6 +234,15 @@ process_t *process_create(
     slot->entry_point =
         entry_point;
 
+    slot->exit_code =
+        0;
+
+    slot->thread_count =
+        0;
+
+    slot->exit_code_set =
+        0;
+
 
     serial_write_string(
         "PROCESS: created\n"
@@ -329,6 +347,15 @@ int process_destroy(
         0;
 
     process->entry_point =
+        0;
+
+    process->exit_code =
+        0;
+
+    process->thread_count =
+        0;
+
+    process->exit_code_set =
         0;
 
 

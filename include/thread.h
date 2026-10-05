@@ -83,6 +83,11 @@ typedef struct thread
 
     kernel_stack_t kernel_stack;
 
+    /*
+     * Exit status code on termination.
+     */
+    int64_t exit_code;
+
 
     /*
      * ========================================================

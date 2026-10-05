@@ -67,6 +67,21 @@ typedef struct
      */
     uint64_t entry_point;
 
+    /*
+     * Exit status code on termination.
+     */
+    int64_t exit_code;
+
+    /*
+     * Active thread count.
+     */
+    uint32_t thread_count;
+
+    /*
+     * Flag indicating whether process exit_code has been recorded.
+     */
+    uint32_t exit_code_set;
+
 } process_t;
 
 

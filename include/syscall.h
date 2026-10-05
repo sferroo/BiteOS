@@ -44,6 +44,7 @@
 #define SYS_DEBUG_WRITE     1ULL
 #define SYS_IPC_SEND        2ULL
 #define SYS_IPC_RECV        3ULL
+#define SYS_EXIT            4ULL
 
 /*
  * Syscall Return / Error Codes
@@ -53,6 +54,7 @@
 #define SYSCALL_EBUSY      (-16LL)  /* Resource or endpoint busy */
 #define SYSCALL_EINVAL     (-22LL)  /* Invalid parameter / length / endpoint */
 #define SYSCALL_ENOSYS     (-38LL)  /* Syscall not implemented */
+#define SYSCALL_ECONNRESET (-104LL) /* Connection reset by peer / partner exit */
 
 
 /*
@@ -135,6 +137,15 @@ int64_t sys_ipc_recv(
     uint64_t endpoint_id,
     uint64_t user_buf_ptr,
     cpu_context_t *frame
+);
+
+/*
+ * Kernel service: SYS_EXIT
+ *
+ * Terminate calling thread/process with exit status.
+ */
+int sys_process_exit(
+    int64_t exit_code
 );
 
 #endif

@@ -334,6 +334,36 @@ user_ipc_receiver_code_start:
     mov rsi, .msg_rx_verified_b_len
     int 0x80
 
+    ; ---------------------------------------------------------
+    ; PHASE 3: TEST C (Partner Exit -> ECONNRESET)
+    ; ---------------------------------------------------------
+    ; Clear receive buffer again
+    mov qword [rsp - 64], 0
+    mov qword [rsp - 56], 0
+    mov qword [rsp - 48], 0
+    mov qword [rsp - 40], 0
+
+    ; Call SYS_IPC_RECV (rax=3, rdi=1, rsi=rsp-64)
+    ; Receiver BLOCKS on CPU1!
+    mov rax, 3
+    mov rdi, 1
+    lea rsi, [rsp - 64]
+    int 0x80
+
+    ; Resumes here when partner (Sender) calls SYS_EXIT(0x55)
+    ; Check if RAX == -104 (SYSCALL_ECONNRESET)
+    cmp rax, -104
+    jne .rx_fail
+
+    ; Mark Test C passed at [rsp - 16]
+    mov qword [rsp - 16], 0xCAFEBABE00000003
+
+    ; Call SYS_DEBUG_WRITE to report Receiver woke with ECONNRESET
+    mov rax, 1                  ; SYS_DEBUG_WRITE
+    lea rdi, [rel .msg_rx_partner_exit]
+    mov rsi, .msg_rx_partner_exit_len
+    int 0x80
+
 .rx_loop_done:
     pause
     jmp .rx_loop_done
@@ -351,6 +381,10 @@ user_ipc_receiver_code_start:
 .msg_rx_verified_b:
     db "[IPC-RENDEZVOUS] receiver -> WOKEN", 10, "[IPC-RENDEZVOUS] receiver -> MESSAGE VERIFIED", 10
 .msg_rx_verified_b_len equ $ - .msg_rx_verified_b
+
+.msg_rx_partner_exit:
+    db "[IPC-RENDEZVOUS] receiver -> WOKEN", 10, "[IPC-RENDEZVOUS] receiver -> RAX = -104 (ECONNRESET)", 10, "[IPC-RENDEZVOUS] RESULT -> IPC PARTNER EXIT OK", 10, 10
+.msg_rx_partner_exit_len equ $ - .msg_rx_partner_exit
 
 user_ipc_receiver_code_end:
 
@@ -428,6 +462,18 @@ user_ipc_sender_code_start:
     mov rax, 1                  ; SYS_DEBUG_WRITE
     lea rdi, [rel .msg_tx_woken_b]
     mov rsi, .msg_tx_woken_b_len
+    int 0x80
+
+    ; Give Receiver time to execute SYS_IPC_RECV and enter THREAD_BLOCKED on CPU1
+    mov rcx, 1000000
+.delay_spin_c:
+    pause
+    dec rcx
+    jnz .delay_spin_c
+
+    ; Ring 3 Minimal Test: SYS_EXIT with exit status = 0x55
+    mov rax, 4                  ; SYS_EXIT
+    mov rdi, 0x55               ; exit status 0x55
     int 0x80
 
 .tx_loop_done:

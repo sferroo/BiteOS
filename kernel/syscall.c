@@ -8,6 +8,9 @@
 #include "thread.h"
 #include "scheduler.h"
 #include "ipc.h"
+#include "cpu.h"
+#include "runqueue.h"
+#include "spinlock.h"
 
 /*
  * ============================================================
@@ -182,6 +185,89 @@ int64_t sys_debug_write(
 
 /*
  * ============================================================
+ * Kernel service: SYS_EXIT
+ * ============================================================
+ */
+
+int sys_process_exit(int64_t exit_code)
+{
+    cpu_t *cpu = cpu_current();
+    if (cpu == 0)
+    {
+        return -1;
+    }
+
+    thread_t *cur = cpu->current;
+    if (cur == 0)
+    {
+        return -1;
+    }
+
+    /* 2. Verify that it is not the idle thread */
+    if (cur == cpu->idle || cur->is_idle)
+    {
+        serial_write_string("[SYS_EXIT] cannot exit idle thread\n");
+        return -1;
+    }
+
+    serial_write_string("[SYS_EXIT] SYS_EXIT dispatched\n");
+    if (exit_code == 0x55)
+    {
+        serial_write_string("[SYS_EXIT] exit status = 0x55\n");
+    }
+    else
+    {
+        serial_write_string("[SYS_EXIT] exit status = 0x");
+        serial_write_hex64((uint64_t)exit_code);
+        serial_write_string("\n");
+    }
+
+    /* 3. Save exit_code */
+    cur->exit_code = exit_code;
+    if (cur->process != 0)
+    {
+        /*
+         * Record process exit status from the first terminal exit.
+         * Subsequent thread exits must not overwrite it.
+         */
+        if (!cur->process->exit_code_set)
+        {
+            cur->process->exit_code = exit_code;
+            cur->process->exit_code_set = 1;
+        }
+    }
+
+    /* 4. IPC cleanup: release endpoint references & wake waiting partner with ECONNRESET */
+    ipc_cleanup_thread(cur);
+
+    /* 5. Remove from runqueue */
+    uint64_t flags = spin_lock_irqsave(&cpu->runqueue_lock);
+    if (cur->runqueue_linked)
+    {
+        runqueue_remove(&cpu->runqueue, cur);
+    }
+    spin_unlock_irqrestore(&cpu->runqueue_lock, flags);
+
+    /* 6. Set state to THREAD_ZOMBIE */
+    cur->state = THREAD_ZOMBIE;
+
+    /* 6. Prevent subsequent wake/migration of the zombie */
+    cur->affinity_mask = 0;
+
+    serial_write_string("[SYS_EXIT] thread -> ZOMBIE\n");
+    serial_write_string("[SYS_EXIT] thread removed from scheduling\n");
+
+    /* Register zombie for deferred reaping on this CPU */
+    cpu->thread_to_reap = cur;
+    serial_write_string("[REAPER] zombie registered CPU=");
+    serial_write_u64(cpu->id);
+    serial_write_string("\n");
+
+    return 0;
+}
+
+/*
+ * ============================================================
  * STEP 4 — Syscall Dispatcher
  * ============================================================
  */
@@ -222,21 +308,29 @@ scheduler_switch_t syscall_handler(cpu_context_t *frame)
             frame->rax = (uint64_t)sys_ipc_recv(pml4_phys, arg1, arg2, frame);
             break;
 
+        case SYS_EXIT:
+            sys_process_exit((int64_t)arg1);
+            break;
+
         default:
             /*
-             * Unknown syscall: return -ENOSYS without kernel panic.
-             */
+              * Unknown syscall: return -ENOSYS without kernel panic.
+              */
             frame->rax = (uint64_t)SYSCALL_ENOSYS;
             break;
     }
 
     /*
-     * If the current thread blocked during the syscall (e.g. IPC rendezvous),
+     * If the current thread blocked or exited during the syscall,
      * deschedule it and switch to the next runnable thread.
      */
     thread_t *cur = thread_current();
-    if (cur != 0 && cur->state == THREAD_BLOCKED)
+    if (cur != 0 && (cur->state == THREAD_BLOCKED || cur->state == THREAD_ZOMBIE))
     {
+        if (cur->state == THREAD_ZOMBIE)
+        {
+            serial_write_string("[SYS_EXIT] CPU switches to another runnable thread\n");
+        }
         return scheduler_schedule_next();
     }
 

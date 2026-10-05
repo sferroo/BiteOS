@@ -10,9 +10,15 @@
  * ============================================================
  */
 
+#define ADDRESS_SPACE_STATE_ACTIVE   0
+#define ADDRESS_SPACE_STATE_TEARDOWN 1
+#define ADDRESS_SPACE_STATE_CORRUPT  2
+
 typedef struct
 {
     uint64_t pml4_physical;
+    uint32_t state;
+    uint32_t flags;
 
 } address_space_t;
 
@@ -32,10 +38,48 @@ int address_space_init(void);
  * ============================================================
  */
 
+#define ADDRESS_SPACE_DESTROY_OK             0
+#define ADDRESS_SPACE_DESTROY_ERR_PREVALID  -1  /* Pre-validation rejected, space remains ACTIVE */
+#define ADDRESS_SPACE_DESTROY_ERR_CORRUPT   -2  /* Destructive failure, space marked CORRUPT */
+#define ADDRESS_SPACE_DESTROY_ERR_BUSY_CR3  -3  /* Active on local CR3 */
+#define ADDRESS_SPACE_DESTROY_ERR_INVALID   -4  /* Null, kernel space, or invalid descriptor */
+
 address_space_t *address_space_create(void);
 
 int address_space_destroy(
     address_space_t *space
+);
+
+int address_space_reclaim_user(
+    address_space_t *space
+);
+
+int address_space_validate_user(
+    address_space_t *space
+);
+
+int address_space_teardown_self_test(
+    void
+);
+
+int address_space_failure_atomicity_self_test(
+    void
+);
+
+int address_space_topology_validation_self_test(
+    void
+);
+
+int address_space_tracking_buffer_overflow_self_test(
+    void
+);
+
+int address_space_destructive_fault_self_test(
+    void
+);
+
+int address_space_reaper_fault_self_test(
+    void
 );
 
 

@@ -320,4 +320,12 @@ int scheduler_wake_thread_cpu(
 uint64_t scheduler_cpu_load_percent(void);
 
 
+/**
+ * ============================================================
+ * Per-CPU Deferred Reaper
+ * ============================================================
+ */
+void scheduler_reap_zombie(void);
+
+
 #endif

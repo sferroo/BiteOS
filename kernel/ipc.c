@@ -524,6 +524,85 @@ int64_t sys_ipc_recv(
 
 /*
  * ============================================================
+ * STEP 3 — IPC Cleanup on Thread Exit
+ * ============================================================
+ */
+
+void ipc_cleanup_thread(thread_t *thread)
+{
+    if (thread == 0)
+    {
+        return;
+    }
+
+    for (uint64_t i = 1; i < IPC_MAX_ENDPOINTS; i++)
+    {
+        ipc_endpoint_t *ep = &endpoint_table[i];
+        if (ep->state != IPC_EP_ACTIVE)
+        {
+            continue;
+        }
+
+        uint64_t flags = spin_lock_irqsave(&ep->lock);
+
+        /*
+         * CASO A — Il thread uscente e' il waiter su questo endpoint
+         */
+        if (ep->waiting_thread == thread)
+        {
+            ep->waiting_thread = 0;
+            ep->waiting_cpu = 0;
+            ep->waiting_action = IPC_WAIT_NONE;
+            ep->waiting_pml4 = 0;
+            ep->waiting_user_buf = 0;
+            ep->message = (ipc_message_t){0};
+
+            spin_unlock_irqrestore(&ep->lock, flags);
+            continue;
+        }
+
+        /*
+         * CASO B — Esiste un partner bloccato in attesa del rendezvous
+         */
+        if (ep->waiting_thread != 0 && ep->waiting_action != IPC_WAIT_NONE)
+        {
+            thread_t *partner = ep->waiting_thread;
+            uint32_t partner_cpu = ep->waiting_cpu;
+
+            serial_write_string("[IPC-CLEANUP] exiting thread found\n");
+            serial_write_string("[IPC-CLEANUP] partner found\n");
+            serial_write_string("[IPC-CLEANUP] partner CPU = ");
+            serial_write_u64((uint64_t)partner_cpu);
+            serial_write_string("\n");
+
+            if (partner->context != 0)
+            {
+                partner->context->rax = (uint64_t)SYSCALL_ECONNRESET;
+            }
+
+            serial_write_string("[IPC-CLEANUP] ECONNRESET\n");
+
+            ep->waiting_thread = 0;
+            ep->waiting_cpu = 0;
+            ep->waiting_action = IPC_WAIT_NONE;
+            ep->waiting_pml4 = 0;
+            ep->waiting_user_buf = 0;
+            ep->message = (ipc_message_t){0};
+
+            spin_unlock_irqrestore(&ep->lock, flags);
+
+            /* Risveglio del partner sulla sua home CPU DOPO il rilascio di ep->lock */
+            scheduler_wake_thread_cpu(partner, partner_cpu);
+            serial_write_string("[IPC-CLEANUP] partner woken\n");
+            continue;
+        }
+
+        spin_unlock_irqrestore(&ep->lock, flags);
+    }
+}
+
+/*
+ * ============================================================
  * IPC Self-Test
  * ============================================================
  */
@@ -626,7 +705,53 @@ int ipc_self_test(void)
     /* Cleanup test endpoint */
     ipc_endpoint_destroy(ep_test);
 
-    serial_write_string("Rendezvous logic            PASS\n\n");
+    serial_write_string("Rendezvous logic            PASS\n");
+
+    /*
+     * 5. Waiter Exit Verification (ipc_cleanup_thread removes waiter without waking)
+     */
+    uint64_t ep_waiter_exit = 0;
+    if (ipc_endpoint_create(&ep_waiter_exit) != 0)
+    {
+        serial_write_string("Waiter exit test            FAIL\n");
+        return -1;
+    }
+
+    ipc_endpoint_t *ep_we = ipc_endpoint_get(ep_waiter_exit);
+    if (ep_we == 0)
+    {
+        serial_write_string("Waiter exit test            FAIL\n");
+        return -1;
+    }
+
+    /* Simulate a thread blocked in IPC_RECV on this endpoint */
+    thread_t dummy_waiter = {0};
+    dummy_waiter.tid = 999;
+    dummy_waiter.state = THREAD_BLOCKED;
+
+    ep_we->waiting_thread = &dummy_waiter;
+    ep_we->waiting_cpu = 0;
+    ep_we->waiting_action = IPC_WAIT_RECV;
+    ep_we->waiting_pml4 = 0x1000;
+    ep_we->waiting_user_buf = 0x00400000;
+
+    /* Execute IPC cleanup for dummy_waiter (Caso A) */
+    ipc_cleanup_thread(&dummy_waiter);
+
+    /* Verify endpoint state was fully reset and no waiter remains */
+    if (ep_we->waiting_thread != 0 ||
+        ep_we->waiting_cpu != 0 ||
+        ep_we->waiting_action != IPC_WAIT_NONE ||
+        ep_we->waiting_pml4 != 0 ||
+        ep_we->waiting_user_buf != 0)
+    {
+        serial_write_string("Waiter exit test            FAIL\n");
+        return -1;
+    }
+
+    ipc_endpoint_destroy(ep_waiter_exit);
+    serial_write_string("Waiter exit test            PASS\n\n");
+
     serial_write_string("RESULT -> IPC SELF-TEST OK\n\n");
 
     return 0;

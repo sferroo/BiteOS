@@ -2,6 +2,11 @@
 #include "vmm.h"
 #include "pmm.h"
 #include "serial.h"
+#include "spinlock.h"
+#include "cpu.h"
+#include "process.h"
+#include "thread.h"
+#include "scheduler.h"
 
 /*
  * ============================================================
@@ -101,6 +106,22 @@ static uint64_t get_current_cr3(void)
     return
         cr3 &
         ADDRESS_SPACE_PAGE_MASK;
+}
+
+
+static int is_valid_physical(
+    uint64_t address)
+{
+    if (address == 0)
+        return 0;
+
+    if (address & (VMM_PAGE_SIZE_4K - 1ULL))
+        return 0;
+
+    if (address > ADDRESS_SPACE_PAGE_MASK)
+        return 0;
+
+    return 1;
 }
 
 
@@ -289,6 +310,12 @@ address_space_t *address_space_create(void)
     spaces[slot].pml4_physical =
         pml4_physical;
 
+    spaces[slot].state =
+        ADDRESS_SPACE_STATE_ACTIVE;
+
+    spaces[slot].flags =
+        0;
+
 
     /*
      * Install minimal kernel low-half mappings.
@@ -298,6 +325,8 @@ address_space_t *address_space_create(void)
             &spaces[slot]) != 0)
     {
         spaces[slot].pml4_physical = 0;
+        spaces[slot].state = ADDRESS_SPACE_STATE_ACTIVE;
+        spaces[slot].flags = 0;
 
         pmm_free_page(
             pml4_physical);
@@ -320,6 +349,512 @@ address_space_t *address_space_create(void)
 }
 
 
+#define AS_MAX_TRACKED_TABLES 1024ULL
+#define AS_MAX_TRACKED_FRAMES 1024ULL
+
+static spinlock_t as_validate_lock = SPINLOCK_INITIALIZER;
+static uint64_t as_tracked_tables[AS_MAX_TRACKED_TABLES];
+static uint64_t as_tracked_frames[AS_MAX_TRACKED_FRAMES];
+static uint64_t as_tracked_table_count = 0;
+static uint64_t as_tracked_frame_count = 0;
+
+static int as_fault_inject_destructive = 0;
+
+static int as_track_table(uint64_t table_phys)
+{
+    for (uint64_t i = 0; i < as_tracked_table_count; i++)
+    {
+        if (as_tracked_tables[i] == table_phys)
+        {
+            return -1;
+        }
+    }
+    if (as_tracked_table_count >= AS_MAX_TRACKED_TABLES)
+    {
+        return -2;
+    }
+    as_tracked_tables[as_tracked_table_count++] = table_phys;
+    return 0;
+}
+
+static int as_track_user_frame(uint64_t frame_phys)
+{
+    for (uint64_t i = 0; i < as_tracked_table_count; i++)
+    {
+        if (as_tracked_tables[i] == frame_phys)
+        {
+            return -1;
+        }
+    }
+    for (uint64_t i = 0; i < as_tracked_frame_count; i++)
+    {
+        if (as_tracked_frames[i] == frame_phys)
+        {
+            return -2;
+        }
+    }
+    if (as_tracked_frame_count >= AS_MAX_TRACKED_FRAMES)
+    {
+        return -3;
+    }
+    as_tracked_frames[as_tracked_frame_count++] = frame_phys;
+    return 0;
+}
+
+
+/*
+ * ============================================================
+ * Pre-validate lower-half private resources (Phase 1: Read-Only)
+ * ============================================================
+ *
+ * Strictly read-only pass over lower-half PML4 entries: 0 to 255.
+ * Verifies all preconditions before any destructive changes:
+ * - Present entries have valid physical addresses.
+ * - Intermediate tables (PDPT, PD, PT) are valid USED PMM frames.
+ * - No unsupported huge pages (PS bit set on PDPT or PD entries).
+ * - No cyclic references or collisions across page-table levels.
+ * - No duplicate references to intermediate tables or user frames.
+ * - Hardware reserved MMIO (VGA 0x000B8000) is recognized.
+ * - User data/code/stack frames are valid USED PMM frames.
+ *
+ * If ANY condition fails, returns -1 WITHOUT modifying any entry
+ * and WITHOUT freeing any frame, ensuring complete failure atomicity.
+ */
+
+int address_space_validate_user(
+    address_space_t *space)
+{
+    if (space == 0)
+        return -1;
+
+    if (space == &kernel_space)
+        return -1;
+
+    if (space->pml4_physical == 0)
+        return -1;
+
+    if (space->state == ADDRESS_SPACE_STATE_CORRUPT)
+    {
+        serial_write_string("AS: validate_user rejected (space marked CORRUPT)\n");
+        return -1;
+    }
+
+    if (space->state == ADDRESS_SPACE_STATE_TEARDOWN)
+    {
+        serial_write_string("AS: validate_user rejected (space already in TEARDOWN)\n");
+        return -1;
+    }
+
+    uint64_t current_cr3 = get_current_cr3();
+    if (current_cr3 == (space->pml4_physical & ADDRESS_SPACE_PAGE_MASK))
+    {
+        serial_write_string("AS: validate_user rejected on active CR3\n");
+        return -1;
+    }
+
+    uint64_t *root_pml4 = table_from_physical(space->pml4_physical);
+    if (root_pml4 == 0)
+    {
+        serial_write_string("AS: validate_user PML4 mapping failed\n");
+        return -1;
+    }
+
+    uint64_t vflags = spin_lock_irqsave(&as_validate_lock);
+    as_tracked_table_count = 0;
+    as_tracked_frame_count = 0;
+
+    for (uint64_t pml4_idx = 0; pml4_idx < 256; pml4_idx++)
+    {
+        uint64_t pml4_entry = root_pml4[pml4_idx];
+        if (!(pml4_entry & VMM_PAGE_PRESENT))
+            continue;
+
+        uint64_t pdpt_phys = pml4_entry & ADDRESS_SPACE_PAGE_MASK;
+        if (!is_valid_physical(pdpt_phys))
+        {
+            serial_write_string("AS: validate_user invalid PDPT physical address\n");
+            spin_unlock_irqrestore(&as_validate_lock, vflags);
+            return -1;
+        }
+
+        /* Check for cycle / self-reference */
+        if (pdpt_phys == space->pml4_physical)
+        {
+            serial_write_string("AS: validate_user PDPT cycle/collision with PML4\n");
+            spin_unlock_irqrestore(&as_validate_lock, vflags);
+            return -1;
+        }
+
+        /* Check for duplicate PDPT table reference */
+        int pdpt_track = as_track_table(pdpt_phys);
+        if (pdpt_track != 0)
+        {
+            if (pdpt_track == -2)
+            {
+                serial_write_string("AS: validate_user PDPT table tracking overflow\n");
+            }
+            else
+            {
+                serial_write_string("AS: validate_user duplicate PDPT table reference detected\n");
+            }
+            spin_unlock_irqrestore(&as_validate_lock, vflags);
+            return -1;
+        }
+
+        if (pmm_frame_state(pdpt_phys) != PMM_FRAME_USED)
+        {
+            serial_write_string("AS: validate_user PDPT table not PMM_FRAME_USED\n");
+            spin_unlock_irqrestore(&as_validate_lock, vflags);
+            return -1;
+        }
+
+        uint64_t *pdpt = table_from_physical(pdpt_phys);
+        if (pdpt == 0)
+        {
+            serial_write_string("AS: validate_user PDPT mapping failed\n");
+            spin_unlock_irqrestore(&as_validate_lock, vflags);
+            return -1;
+        }
+
+        for (uint64_t pdpt_idx = 0; pdpt_idx < ADDRESS_SPACE_ENTRIES; pdpt_idx++)
+        {
+            uint64_t pdpt_entry = pdpt[pdpt_idx];
+            if (!(pdpt_entry & VMM_PAGE_PRESENT))
+                continue;
+
+            /* Check PS bit: 1 GiB huge pages are not supported in lower half */
+            if (pdpt_entry & VMM_PAGE_LARGE)
+            {
+                serial_write_string("AS: validate_user unsupported 1 GiB page in lower-half\n");
+                spin_unlock_irqrestore(&as_validate_lock, vflags);
+                return -1;
+            }
+
+            uint64_t pd_phys = pdpt_entry & ADDRESS_SPACE_PAGE_MASK;
+            if (!is_valid_physical(pd_phys))
+            {
+                serial_write_string("AS: validate_user invalid PD physical address\n");
+                spin_unlock_irqrestore(&as_validate_lock, vflags);
+                return -1;
+            }
+
+            /* Check for cycle / collision */
+            if (pd_phys == pdpt_phys || pd_phys == space->pml4_physical)
+            {
+                serial_write_string("AS: validate_user PD cycle/collision detected\n");
+                spin_unlock_irqrestore(&as_validate_lock, vflags);
+                return -1;
+            }
+
+            /* Check for duplicate PD table reference */
+            int pd_track = as_track_table(pd_phys);
+            if (pd_track != 0)
+            {
+                if (pd_track == -2)
+                {
+                    serial_write_string("AS: validate_user PD table tracking overflow\n");
+                }
+                else
+                {
+                    serial_write_string("AS: validate_user duplicate PD table reference detected\n");
+                }
+                spin_unlock_irqrestore(&as_validate_lock, vflags);
+                return -1;
+            }
+
+            if (pmm_frame_state(pd_phys) != PMM_FRAME_USED)
+            {
+                serial_write_string("AS: validate_user PD table not PMM_FRAME_USED\n");
+                spin_unlock_irqrestore(&as_validate_lock, vflags);
+                return -1;
+            }
+
+            uint64_t *pd = table_from_physical(pd_phys);
+            if (pd == 0)
+            {
+                serial_write_string("AS: validate_user PD mapping failed\n");
+                spin_unlock_irqrestore(&as_validate_lock, vflags);
+                return -1;
+            }
+
+            for (uint64_t pd_idx = 0; pd_idx < ADDRESS_SPACE_ENTRIES; pd_idx++)
+            {
+                uint64_t pd_entry = pd[pd_idx];
+                if (!(pd_entry & VMM_PAGE_PRESENT))
+                    continue;
+
+                /* Check PS bit: 2 MiB huge pages are not supported in lower half */
+                if (pd_entry & VMM_PAGE_LARGE)
+                {
+                    serial_write_string("AS: validate_user unsupported 2 MiB page in lower-half\n");
+                    spin_unlock_irqrestore(&as_validate_lock, vflags);
+                    return -1;
+                }
+
+                uint64_t pt_phys = pd_entry & ADDRESS_SPACE_PAGE_MASK;
+                if (!is_valid_physical(pt_phys))
+                {
+                    serial_write_string("AS: validate_user invalid PT physical address\n");
+                    spin_unlock_irqrestore(&as_validate_lock, vflags);
+                    return -1;
+                }
+
+                /* Check for cycle / collision */
+                if (pt_phys == pd_phys || pt_phys == pdpt_phys || pt_phys == space->pml4_physical)
+                {
+                    serial_write_string("AS: validate_user PT cycle/collision detected\n");
+                    spin_unlock_irqrestore(&as_validate_lock, vflags);
+                    return -1;
+                }
+
+                /* Check for duplicate PT table reference */
+                int pt_track = as_track_table(pt_phys);
+                if (pt_track != 0)
+                {
+                    if (pt_track == -2)
+                    {
+                        serial_write_string("AS: validate_user PT table tracking overflow\n");
+                    }
+                    else
+                    {
+                        serial_write_string("AS: validate_user duplicate PT table reference detected\n");
+                    }
+                    spin_unlock_irqrestore(&as_validate_lock, vflags);
+                    return -1;
+                }
+
+                if (pmm_frame_state(pt_phys) != PMM_FRAME_USED)
+                {
+                    serial_write_string("AS: validate_user PT table not PMM_FRAME_USED\n");
+                    spin_unlock_irqrestore(&as_validate_lock, vflags);
+                    return -1;
+                }
+
+                uint64_t *pt = table_from_physical(pt_phys);
+                if (pt == 0)
+                {
+                    serial_write_string("AS: validate_user PT mapping failed\n");
+                    spin_unlock_irqrestore(&as_validate_lock, vflags);
+                    return -1;
+                }
+
+                for (uint64_t pt_idx = 0; pt_idx < ADDRESS_SPACE_ENTRIES; pt_idx++)
+                {
+                    uint64_t pt_entry = pt[pt_idx];
+                    if (!(pt_entry & VMM_PAGE_PRESENT))
+                        continue;
+
+                    uint64_t frame_phys = pt_entry & ADDRESS_SPACE_PAGE_MASK;
+                    if (!is_valid_physical(frame_phys))
+                    {
+                        serial_write_string("AS: validate_user invalid frame physical address\n");
+                        spin_unlock_irqrestore(&as_validate_lock, vflags);
+                        return -1;
+                    }
+
+                    /* Hardware VGA mapping (0x000B8000) is reserved MMIO: valid, not freed */
+                    if (frame_phys == ADDRESS_SPACE_VGA_PHYSICAL)
+                    {
+                        continue;
+                    }
+
+                    /* User data/code/stack frame must be in USED state */
+                    if (pt_entry & VMM_PAGE_USER)
+                    {
+                        int track_res = as_track_user_frame(frame_phys);
+                        if (track_res == -1)
+                        {
+                            serial_write_string("AS: validate_user user frame overlaps page table\n");
+                            spin_unlock_irqrestore(&as_validate_lock, vflags);
+                            return -1;
+                        }
+                        if (track_res == -2)
+                        {
+                            serial_write_string("AS: validate_user duplicate user frame mapping detected\n");
+                            spin_unlock_irqrestore(&as_validate_lock, vflags);
+                            return -1;
+                        }
+                        if (track_res == -3)
+                        {
+                            serial_write_string("AS: validate_user frame tracking overflow\n");
+                            spin_unlock_irqrestore(&as_validate_lock, vflags);
+                            return -1;
+                        }
+
+                        pmm_frame_state_t state = pmm_frame_state(frame_phys);
+                        if (state != PMM_FRAME_USED)
+                        {
+                            serial_write_string("AS: validate_user non-USED user frame detected\n");
+                            spin_unlock_irqrestore(&as_validate_lock, vflags);
+                            return -1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    spin_unlock_irqrestore(&as_validate_lock, vflags);
+    return 0;
+}
+
+
+/*
+ * ============================================================
+ * Reclaim lower-half private resources (Phase 2: Destructive)
+ * ============================================================
+ *
+ * Executed ONLY after Phase 1 (address_space_validate_user) passes.
+ * Bottom-up deallocation:
+ * 1. Zero PTEs, free user data frames.
+ * 2. Zero PDEs, free PT table frames.
+ * 3. Zero PDPTEs, free PD table frames.
+ * 4. Zero PML4Es, free PDPT table frames.
+ */
+
+int address_space_reclaim_user(
+    address_space_t *space)
+{
+    if (space == 0 || space->pml4_physical == 0)
+        return -1;
+
+    if (space->state == ADDRESS_SPACE_STATE_CORRUPT)
+    {
+        serial_write_string("AS: reclaim_user rejected (space marked CORRUPT)\n");
+        return -2;
+    }
+
+    if (space->state == ADDRESS_SPACE_STATE_TEARDOWN)
+    {
+        serial_write_string("AS: reclaim_user rejected (space already in TEARDOWN)\n");
+        return -1;
+    }
+
+    /*
+     * Phase 1: Strictly read-only pre-validation of entire lower-half.
+     * If any error, unsupported huge page, or invalid frame is detected,
+     * abort immediately without modifying any entries or freeing any frames.
+     */
+    if (address_space_validate_user(space) != 0)
+    {
+        serial_write_string("AS: reclaim_user pre-validation FAILED\n");
+        return -1;
+    }
+
+    /*
+     * Phase 2: Destructive bottom-up deallocation.
+     * Mark space as undergoing destructive teardown.
+     */
+    space->state = ADDRESS_SPACE_STATE_TEARDOWN;
+
+    uint64_t *root_pml4 = table_from_physical(space->pml4_physical);
+    if (root_pml4 == 0)
+    {
+        space->state = ADDRESS_SPACE_STATE_CORRUPT;
+        serial_write_string("AS: reclaim_user PML4 mapping failed - space marked CORRUPT\n");
+        return -2;
+    }
+
+    for (uint64_t pml4_idx = 0; pml4_idx < 256; pml4_idx++)
+    {
+        uint64_t pml4_entry = root_pml4[pml4_idx];
+        if (!(pml4_entry & VMM_PAGE_PRESENT))
+            continue;
+
+        uint64_t pdpt_phys = pml4_entry & ADDRESS_SPACE_PAGE_MASK;
+        uint64_t *pdpt = table_from_physical(pdpt_phys);
+
+        for (uint64_t pdpt_idx = 0; pdpt_idx < ADDRESS_SPACE_ENTRIES; pdpt_idx++)
+        {
+            uint64_t pdpt_entry = pdpt[pdpt_idx];
+            if (!(pdpt_entry & VMM_PAGE_PRESENT))
+                continue;
+
+            uint64_t pd_phys = pdpt_entry & ADDRESS_SPACE_PAGE_MASK;
+            uint64_t *pd = table_from_physical(pd_phys);
+
+            for (uint64_t pd_idx = 0; pd_idx < ADDRESS_SPACE_ENTRIES; pd_idx++)
+            {
+                uint64_t pd_entry = pd[pd_idx];
+                if (!(pd_entry & VMM_PAGE_PRESENT))
+                    continue;
+
+                uint64_t pt_phys = pd_entry & ADDRESS_SPACE_PAGE_MASK;
+                uint64_t *pt = table_from_physical(pt_phys);
+
+                for (uint64_t pt_idx = 0; pt_idx < ADDRESS_SPACE_ENTRIES; pt_idx++)
+                {
+                    uint64_t pt_entry = pt[pt_idx];
+                    if (!(pt_entry & VMM_PAGE_PRESENT))
+                        continue;
+
+                    uint64_t frame_phys = pt_entry & ADDRESS_SPACE_PAGE_MASK;
+
+                    /* Hardware VGA mapping (0x000B8000) is reserved MMIO: never free through PMM */
+                    if (frame_phys == ADDRESS_SPACE_VGA_PHYSICAL)
+                    {
+                        pt[pt_idx] = 0;
+                        continue;
+                    }
+
+                    if (pt_entry & VMM_PAGE_USER)
+                    {
+                        if (as_fault_inject_destructive)
+                        {
+                            as_fault_inject_destructive = 0;
+                            space->state = ADDRESS_SPACE_STATE_CORRUPT;
+                            serial_write_string("AS: FAULT INJECTED during data frame free - space marked CORRUPT\n");
+                            return -2;
+                        }
+
+                        if (pmm_free_page(frame_phys) != 0)
+                        {
+                            space->state = ADDRESS_SPACE_STATE_CORRUPT;
+                            serial_write_string("AS: reclaim_user data frame free FAILED - space marked CORRUPT\n");
+                            return -2;
+                        }
+                    }
+
+                    pt[pt_idx] = 0;
+                }
+
+                /* PT table entries all processed: free PT frame */
+                if (pmm_free_page(pt_phys) != 0)
+                {
+                    space->state = ADDRESS_SPACE_STATE_CORRUPT;
+                    serial_write_string("AS: reclaim_user PT table free FAILED - space marked CORRUPT\n");
+                    return -2;
+                }
+
+                pd[pd_idx] = 0;
+            }
+
+            /* PD table entries all processed: free PD frame */
+            if (pmm_free_page(pd_phys) != 0)
+            {
+                space->state = ADDRESS_SPACE_STATE_CORRUPT;
+                serial_write_string("AS: reclaim_user PD table free FAILED - space marked CORRUPT\n");
+                return -2;
+            }
+
+            pdpt[pdpt_idx] = 0;
+        }
+
+        /* PDPT table entries all processed: free PDPT frame */
+        if (pmm_free_page(pdpt_phys) != 0)
+        {
+            space->state = ADDRESS_SPACE_STATE_CORRUPT;
+            serial_write_string("AS: reclaim_user PDPT table free FAILED - space marked CORRUPT\n");
+            return -2;
+        }
+
+        root_pml4[pml4_idx] = 0;
+    }
+
+    return 0;
+}
+
+
 /*
  * ============================================================
  * Destroy
@@ -329,60 +864,68 @@ address_space_t *address_space_create(void)
 int address_space_destroy(
     address_space_t *space)
 {
-    if (space == 0)
-        return -1;
-
-
-    if (space == &kernel_space)
-        return -1;
-
+    if (space == 0 || space == &kernel_space || space->pml4_physical == 0)
+        return ADDRESS_SPACE_DESTROY_ERR_INVALID;
 
     if (space == current_space)
-        return -1;
+        return ADDRESS_SPACE_DESTROY_ERR_BUSY_CR3;
 
-
-    if (space->pml4_physical == 0)
-        return -1;
-
-
-    /*
-     * Remove the automatically installed VGA mapping.
-     *
-     * The physical VGA page itself is NOT freed.
-     */
-
-    if (vmm_unmap_page_in_space(
-            space->pml4_physical,
-            ADDRESS_SPACE_VGA_ADDRESS) != 0)
+    if (space->state == ADDRESS_SPACE_STATE_CORRUPT)
     {
-        serial_write_string(
-            "AS: VGA mapping cleanup FAILED\n");
-
-        return -1;
+        serial_write_string("AS: destroy rejected (space marked CORRUPT)\n");
+        return ADDRESS_SPACE_DESTROY_ERR_CORRUPT;
     }
 
+    if (space->state == ADDRESS_SPACE_STATE_TEARDOWN)
+    {
+        serial_write_string("AS: destroy rejected (space already in TEARDOWN)\n");
+        return ADDRESS_SPACE_DESTROY_ERR_INVALID;
+    }
 
     /*
-     * User mappings and dynamically-created tables must have
-     * already been unmapped.
-     *
-     * The PML4 itself can then be returned to PMM.
+     * Safety check: reject destruction if active on local CR3.
      */
+    uint64_t current_cr3 = get_current_cr3();
+    if (current_cr3 == (space->pml4_physical & ADDRESS_SPACE_PAGE_MASK))
+    {
+        serial_write_string("AS: destroy rejected on active CR3\n");
+        return ADDRESS_SPACE_DESTROY_ERR_BUSY_CR3;
+    }
 
+    /*
+     * 1. Reclaim all private lower-half resources (user pages, intermediate tables, VGA PTE).
+     */
+    int reclaim_res = address_space_reclaim_user(space);
+    if (reclaim_res != 0)
+    {
+        if (space->state == ADDRESS_SPACE_STATE_CORRUPT || reclaim_res == -2)
+        {
+            serial_write_string("AS: lower-half reclaim FAILED - space marked CORRUPT\n");
+            return ADDRESS_SPACE_DESTROY_ERR_CORRUPT;
+        }
+        else
+        {
+            serial_write_string("AS: lower-half reclaim pre-validation rejected\n");
+            return ADDRESS_SPACE_DESTROY_ERR_PREVALID;
+        }
+    }
+
+    /*
+     * 2. The PML4 itself can then be returned to PMM.
+     */
     if (pmm_free_page(
             space->pml4_physical) != 0)
     {
+        space->state = ADDRESS_SPACE_STATE_CORRUPT;
         serial_write_string(
-            "AS: PML4 free FAILED\n");
+            "AS: PML4 free FAILED - space marked CORRUPT\n");
 
-        return -1;
+        return ADDRESS_SPACE_DESTROY_ERR_CORRUPT;
     }
 
-
     /*
-     * Release descriptor.
+     * 3. Release descriptor only after reclaim & PML4 free succeed.
      */
-
     for (uint64_t i = 0;
          i < ADDRESS_SPACE_MAX;
          i++)
@@ -394,11 +937,11 @@ int address_space_destroy(
         }
     }
 
-
     space->pml4_physical = 0;
+    space->state = ADDRESS_SPACE_STATE_ACTIVE;
+    space->flags = 0;
 
-
-    return 0;
+    return ADDRESS_SPACE_DESTROY_OK;
 }
 
 
@@ -426,6 +969,13 @@ int address_space_switch(
 
     if (space->pml4_physical == 0)
         return -1;
+
+    if (space->state != ADDRESS_SPACE_STATE_ACTIVE)
+    {
+        serial_write_string(
+            "AS: switch rejected on non-ACTIVE space\n");
+        return -1;
+    }
 
 
     /*
@@ -1006,6 +1556,925 @@ failure_destroy:
 
 /*
  * ============================================================
+ * Teardown & PMM Accounting Self-Test
+ * ============================================================
+ *
+ * Verifies that:
+ * 1. Creating an address space and allocating user mappings (code + stack)
+ *    consumes PMM frames for PML4, intermediate tables, and data frames.
+ * 2. Calling address_space_destroy() reclaims every single user data frame,
+ *    every intermediate table frame, and the PML4 frame.
+ * 3. The PMM free page count returns exactly to its pre-allocation count.
+ * 4. Hardware reserved VGA mapping (0x000B8000) is NOT freed.
+ */
+
+int address_space_teardown_self_test(void)
+{
+    serial_write_string("[TEST] Address-Space Teardown PMM accounting START\n");
+
+    uint64_t free_before = pmm_free_page_count();
+    serial_write_string("[TEST] PMM free frames before creation: ");
+    serial_write_u64(free_before);
+    serial_write_string("\n");
+
+    /* 1. Create a test address space (allocates PML4, plus VGA low-half tables PDPT, PD, PT) */
+    address_space_t *test_space = address_space_create();
+    if (test_space == 0)
+    {
+        serial_write_string("[TEST] Address space creation failed\n");
+        return -1;
+    }
+
+    /* 2. Allocate and map user code page (0x400000) and user stack page (0x800000) */
+    uint64_t user_code_phys = pmm_alloc_page();
+    uint64_t user_stack_phys = pmm_alloc_page();
+    if (user_code_phys == 0 || user_stack_phys == 0)
+    {
+        serial_write_string("[TEST] User frames allocation failed\n");
+        if (user_code_phys != 0)
+            pmm_free_page(user_code_phys);
+        if (user_stack_phys != 0)
+            pmm_free_page(user_stack_phys);
+        address_space_destroy(test_space);
+        return -1;
+    }
+
+    if (address_space_map(test_space, 0x400000ULL, user_code_phys,
+                          VMM_PAGE_PRESENT | VMM_PAGE_USER) != 0)
+    {
+        serial_write_string("[TEST] User code mapping failed\n");
+        pmm_free_page(user_code_phys);
+        pmm_free_page(user_stack_phys);
+        address_space_destroy(test_space);
+        return -1;
+    }
+
+    if (address_space_map(test_space, 0x800000ULL, user_stack_phys,
+                          VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_USER) != 0)
+    {
+        serial_write_string("[TEST] User stack mapping failed\n");
+        pmm_free_page(user_stack_phys);
+        address_space_destroy(test_space);
+        return -1;
+    }
+
+    uint64_t free_during = pmm_free_page_count();
+    serial_write_string("[TEST] PMM free frames with user mappings: ");
+    serial_write_u64(free_during);
+    serial_write_string(" (allocated ");
+    serial_write_u64(free_before - free_during);
+    serial_write_string(" frames)\n");
+
+    if (free_during >= free_before)
+    {
+        serial_write_string("[TEST] ERROR: expected free pages to decrease\n");
+        address_space_destroy(test_space);
+        return -1;
+    }
+
+    /* 3. Destroy address space - must reclaim all user pages, tables, and PML4 */
+    if (address_space_destroy(test_space) != 0)
+    {
+        serial_write_string("[TEST] Address space destroy failed\n");
+        return -1;
+    }
+
+    uint64_t free_after = pmm_free_page_count();
+    serial_write_string("[TEST] PMM free frames after teardown: ");
+    serial_write_u64(free_after);
+    serial_write_string("\n");
+
+    if (free_after != free_before)
+    {
+        serial_write_string("[TEST] ERROR: PMM leak or accounting mismatch!\n");
+        return -1;
+    }
+
+    serial_write_string("[TEST] Address-Space Teardown PMM accounting -> OK\n");
+    return 0;
+}
+
+
+/*
+ * ============================================================
+ * Failure Atomicity Self-Test (Negative & All-or-Nothing Test)
+ * ============================================================
+ *
+ * Verifies that:
+ * 1. An address space containing an unsupported condition (e.g. 1 GiB huge page)
+ *    alongside valid user mappings (0x400000) is REJECTED by teardown.
+ * 2. Pre-validation prevents ANY premature deallocations:
+ *    the PMM free frame count remains completely unchanged after rejection.
+ * 3. Existing valid entries remain untouched and present.
+ * 4. After removing the unsupported condition, normal teardown succeeds
+ *    and reclaims all resources, returning PMM exactly to initial_free.
+ */
+
+int address_space_failure_atomicity_self_test(void)
+{
+    serial_write_string("[TEST] Address-Space Teardown Failure Atomicity START\n");
+
+    uint64_t initial_free = pmm_free_page_count();
+
+    /* 1. Create a test address space (allocates PML4, plus VGA low-half tables) */
+    address_space_t *test_space = address_space_create();
+    if (test_space == 0)
+    {
+        serial_write_string("[TEST] Failure atomicity: address space creation failed\n");
+        return -1;
+    }
+
+    /* 2. Map normal user code at 0x400000 */
+    uint64_t code_phys = pmm_alloc_page();
+    if (code_phys == 0)
+    {
+        address_space_destroy(test_space);
+        return -1;
+    }
+    if (address_space_map(test_space, 0x400000ULL, code_phys, VMM_PAGE_PRESENT | VMM_PAGE_USER) != 0)
+    {
+        pmm_free_page(code_phys);
+        address_space_destroy(test_space);
+        return -1;
+    }
+
+    /* 3. Inject an unsupported 1 GiB huge page in the lower half at PML4[1] -> PDPT[0] */
+    uint64_t *pml4 = table_from_physical(test_space->pml4_physical);
+    uint64_t pdpt_phys = pmm_alloc_page();
+    if (pdpt_phys == 0)
+    {
+        address_space_destroy(test_space);
+        return -1;
+    }
+    uint64_t *pdpt = table_from_physical(pdpt_phys);
+    clear_table(pdpt);
+    /* Injected 1 GiB huge page */
+    pdpt[0] = 0x40000000ULL | VMM_PAGE_PRESENT | VMM_PAGE_LARGE | VMM_PAGE_USER;
+    pml4[1] = pdpt_phys | VMM_PAGE_PRESENT | VMM_PAGE_USER | VMM_PAGE_WRITABLE;
+
+    uint64_t free_with_invalid = pmm_free_page_count();
+
+    /* 4. Attempt teardown: MUST FAIL due to pre-validation encountering the huge page */
+    if (address_space_destroy(test_space) == 0)
+    {
+        serial_write_string("[TEST] ERROR: address_space_destroy succeeded despite huge page!\n");
+        pml4[1] = 0;
+        pmm_free_page(pdpt_phys);
+        return -1;
+    }
+
+    /* 5. VERIFY ATOMICITY:
+     * - The PMM free count must be IDENTICAL to free_with_invalid (zero partial frees!).
+     * - The entries in PML4[0] must still be present and untouched.
+     */
+    uint64_t free_after_reject = pmm_free_page_count();
+    if (free_after_reject != free_with_invalid)
+    {
+        serial_write_string("[TEST] ERROR: failure atomicity violated! PMM frames changed during failed destroy!\n");
+        pml4[1] = 0;
+        pmm_free_page(pdpt_phys);
+        return -1;
+    }
+
+    if (!(pml4[0] & VMM_PAGE_PRESENT))
+    {
+        serial_write_string("[TEST] ERROR: PML4[0] was prematurely cleared!\n");
+        pml4[1] = 0;
+        pmm_free_page(pdpt_phys);
+        return -1;
+    }
+
+    serial_write_string("[TEST] Pre-validation rejection verified -> OK\n");
+    serial_write_string("[TEST] Failure atomicity (zero premature frees) -> OK\n");
+
+    /* 6. Clean up the injected test condition */
+    pml4[1] = 0;
+    if (pmm_free_page(pdpt_phys) != 0)
+    {
+        serial_write_string("[TEST] Clean up of injected PDPT failed\n");
+        return -1;
+    }
+
+    /* 7. Now destroy test_space normally - must succeed and restore PMM to initial_free */
+    if (address_space_destroy(test_space) != 0)
+    {
+        serial_write_string("[TEST] Clean destroy of test_space failed\n");
+        return -1;
+    }
+
+    uint64_t final_free = pmm_free_page_count();
+    if (final_free != initial_free)
+    {
+        serial_write_string("[TEST] ERROR: PMM leak after failure atomicity test cleanup!\n");
+        return -1;
+    }
+
+    serial_write_string("[TEST] Address-Space Teardown Failure Atomicity -> OK\n");
+    return 0;
+}
+
+
+/*
+ * ============================================================
+ * Self-Test: Topology validation (duplicate tables, cycles, aliasing)
+ * ============================================================
+ */
+
+int address_space_topology_validation_self_test(void)
+{
+    uint64_t initial_free = pmm_free_page_count();
+
+    /* 1. Allocate test space */
+    address_space_t *test_space = address_space_create();
+    if (test_space == 0)
+    {
+        serial_write_string("[TEST] Topology self-test: create failed\n");
+        return -1;
+    }
+
+    /* 2. Map standard user code at 0x400000 */
+    uint64_t code_phys = pmm_alloc_page();
+    if (code_phys == 0)
+    {
+        address_space_destroy(test_space);
+        return -1;
+    }
+
+    if (vmm_map_page_in_space(
+            test_space->pml4_physical,
+            0x400000ULL,
+            code_phys,
+            VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_USER) != 0)
+    {
+        pmm_free_page(code_phys);
+        address_space_destroy(test_space);
+        return -1;
+    }
+
+    /*
+     * Subtest A: Duplicate PD table reference
+     * Find the PD table mapped under PML4[0] -> PDPT[0], and inject it also into PDPT[1].
+     */
+    uint64_t *pml4 = table_from_physical(test_space->pml4_physical);
+    uint64_t pdpt_phys = pml4[0] & ADDRESS_SPACE_PAGE_MASK;
+    uint64_t *pdpt = table_from_physical(pdpt_phys);
+    uint64_t orig_pd_entry = pdpt[0];
+
+    /* Inject duplicate reference */
+    pdpt[1] = orig_pd_entry;
+
+    uint64_t free_before_dup = pmm_free_page_count();
+    if (address_space_destroy(test_space) == 0)
+    {
+        serial_write_string("[TEST] ERROR: destroy succeeded despite duplicate table reference!\n");
+        pdpt[1] = 0;
+        return -1;
+    }
+
+    if (pmm_free_page_count() != free_before_dup)
+    {
+        serial_write_string("[TEST] ERROR: frames prematurely freed on duplicate table failure!\n");
+        pdpt[1] = 0;
+        return -1;
+    }
+
+    pdpt[1] = 0;
+    serial_write_string("[TEST] Duplicate table reference rejected -> OK\n");
+
+    /*
+     * Subtest B: Table cycle / collision (PML4 reference in PDPT)
+     */
+    pdpt[1] = test_space->pml4_physical | VMM_PAGE_PRESENT | VMM_PAGE_USER | VMM_PAGE_WRITABLE;
+    if (address_space_destroy(test_space) == 0)
+    {
+        serial_write_string("[TEST] ERROR: destroy succeeded despite table cycle!\n");
+        pdpt[1] = 0;
+        return -1;
+    }
+
+    if (pmm_free_page_count() != free_before_dup)
+    {
+        serial_write_string("[TEST] ERROR: frames prematurely freed on cycle failure!\n");
+        pdpt[1] = 0;
+        return -1;
+    }
+
+    pdpt[1] = 0;
+    serial_write_string("[TEST] Table cycle/collision rejected -> OK\n");
+
+    /*
+     * Subtest C: Intra-space aliasing (same user frame mapped twice)
+     */
+    if (vmm_map_page_in_space(
+            test_space->pml4_physical,
+            0x401000ULL,
+            code_phys,
+            VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_USER) != 0)
+    {
+        serial_write_string("[TEST] Mapping second alias failed\n");
+        return -1;
+    }
+
+    if (address_space_destroy(test_space) == 0)
+    {
+        serial_write_string("[TEST] ERROR: destroy succeeded despite aliased user frame!\n");
+        return -1;
+    }
+
+    if (pmm_free_page_count() != free_before_dup)
+    {
+        serial_write_string("[TEST] ERROR: frames prematurely freed on alias failure!\n");
+        return -1;
+    }
+
+    serial_write_string("[TEST] Intra-space frame aliasing rejected -> OK\n");
+
+    /* Clean up the duplicate mapping: unmap 0x401000 without freeing code_phys */
+    uint64_t *pd = table_from_physical(pdpt[0] & ADDRESS_SPACE_PAGE_MASK);
+    uint64_t *pt = table_from_physical(pd[2] & ADDRESS_SPACE_PAGE_MASK);
+    pt[1] = 0;
+
+    /* Now destroy test_space cleanly */
+    if (address_space_destroy(test_space) != 0)
+    {
+        serial_write_string("[TEST] Clean destroy failed in topology test\n");
+        return -1;
+    }
+
+    if (pmm_free_page_count() != initial_free)
+    {
+        serial_write_string("[TEST] ERROR: PMM leak after topology test!\n");
+        return -1;
+    }
+
+    serial_write_string("[TEST] Address-Space Topology Validation -> OK\n");
+    return 0;
+}
+
+
+/*
+ * ============================================================
+ * Self-Test: Destructive phase fault injection and quarantine
+ * ============================================================
+ */
+
+int address_space_destructive_fault_self_test(void)
+{
+    uint64_t initial_free = pmm_free_page_count();
+
+    address_space_t *test_space = address_space_create();
+    if (test_space == 0)
+    {
+        return -1;
+    }
+
+    uint64_t code_phys = pmm_alloc_page();
+    if (code_phys == 0)
+    {
+        address_space_destroy(test_space);
+        return -1;
+    }
+
+    if (vmm_map_page_in_space(
+            test_space->pml4_physical,
+            0x400000ULL,
+            code_phys,
+            VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE | VMM_PAGE_USER) != 0)
+    {
+        pmm_free_page(code_phys);
+        address_space_destroy(test_space);
+        return -1;
+    }
+
+    /* Save references to tables before fault for clean manual recovery */
+    uint64_t test_pml4_phys = test_space->pml4_physical;
+    uint64_t *pml4 = table_from_physical(test_pml4_phys);
+    uint64_t pdpt_phys = pml4[0] & ADDRESS_SPACE_PAGE_MASK;
+    uint64_t *pdpt = table_from_physical(pdpt_phys);
+    uint64_t pd_phys = pdpt[0] & ADDRESS_SPACE_PAGE_MASK;
+    uint64_t *pd = table_from_physical(pd_phys);
+    uint64_t pt_code_phys = pd[2] & ADDRESS_SPACE_PAGE_MASK;
+
+    /* Arm fault injection */
+    as_fault_inject_destructive = 1;
+
+    /* Attempt teardown: MUST fail during Phase 2 on the user data frame */
+    if (address_space_destroy(test_space) == 0)
+    {
+        serial_write_string("[TEST] ERROR: destroy succeeded despite injected fault!\n");
+        return -1;
+    }
+
+    /* Verify space is marked CORRUPT */
+    if (test_space->state != ADDRESS_SPACE_STATE_CORRUPT)
+    {
+        serial_write_string("[TEST] ERROR: failed space was not marked CORRUPT!\n");
+        return -1;
+    }
+
+    /* Verify repeated destroy is immediately rejected */
+    if (address_space_destroy(test_space) == 0)
+    {
+        serial_write_string("[TEST] ERROR: repeated destroy on CORRUPT space succeeded!\n");
+        return -1;
+    }
+
+    /* Verify switch to CORRUPT space is rejected */
+    if (address_space_switch(test_space) == 0)
+    {
+        serial_write_string("[TEST] ERROR: switch to CORRUPT space succeeded!\n");
+        return -1;
+    }
+
+    serial_write_string("[TEST] Destructive fault handling & quarantine verified -> OK\n");
+
+    /*
+     * Deterministic manual recovery of test resources to prevent test contamination:
+     * Free the tables and frames that were not freed due to the fault injection.
+     * Note: pt_vga_phys was already reclaimed during the first PT iteration prior to the fault.
+     */
+    pmm_free_page(code_phys);
+    pmm_free_page(pt_code_phys);
+    pmm_free_page(pd_phys);
+    pmm_free_page(pdpt_phys);
+    pmm_free_page(test_pml4_phys);
+
+    /* Reset test descriptor slot */
+    for (uint64_t i = 0; i < ADDRESS_SPACE_MAX; i++)
+    {
+        if (&spaces[i] == test_space)
+        {
+            space_used[i] = 0;
+            break;
+        }
+    }
+    test_space->pml4_physical = 0;
+    test_space->state = ADDRESS_SPACE_STATE_ACTIVE;
+    test_space->flags = 0;
+
+    if (pmm_free_page_count() != initial_free)
+    {
+        serial_write_string("[TEST] ERROR: PMM leak after destructive fault test recovery!\n");
+        return -1;
+    }
+
+    serial_write_string("[TEST] Destructive Fault Self-Test -> OK\n");
+    return 0;
+}
+
+
+/*
+ * ============================================================
+ * Self-Test: Tracking buffer capacity and overflow rejection
+ * ============================================================
+ */
+
+int address_space_tracking_buffer_overflow_self_test(void)
+{
+    uint64_t vflags = spin_lock_irqsave(&as_validate_lock);
+    uint64_t saved_table_count = as_tracked_table_count;
+    uint64_t saved_frame_count = as_tracked_frame_count;
+
+    /* 1. Test table tracking buffer capacity & overflow rejection */
+    as_tracked_table_count = 0;
+    for (uint64_t i = 0; i < AS_MAX_TRACKED_TABLES; i++)
+    {
+        uint64_t fake_table = (i + 1) * 0x1000ULL;
+        if (as_track_table(fake_table) != 0)
+        {
+            as_tracked_table_count = saved_table_count;
+            as_tracked_frame_count = saved_frame_count;
+            spin_unlock_irqrestore(&as_validate_lock, vflags);
+            serial_write_string("[TEST] ERROR: as_track_table failed during filling\n");
+            return -1;
+        }
+    }
+
+    if (as_tracked_table_count != AS_MAX_TRACKED_TABLES)
+    {
+        as_tracked_table_count = saved_table_count;
+        as_tracked_frame_count = saved_frame_count;
+        spin_unlock_irqrestore(&as_validate_lock, vflags);
+        serial_write_string("[TEST] ERROR: as_tracked_table_count mismatch\n");
+        return -1;
+    }
+
+    /* Attempt to track one more table beyond capacity: MUST return -2 (overflow) */
+    int table_overflow_res = as_track_table(0xBAADF00D000ULL);
+    if (table_overflow_res != -2)
+    {
+        as_tracked_table_count = saved_table_count;
+        as_tracked_frame_count = saved_frame_count;
+        spin_unlock_irqrestore(&as_validate_lock, vflags);
+        serial_write_string("[TEST] ERROR: as_track_table did not return -2 on full buffer\n");
+        return -1;
+    }
+
+    /* Verify count has not incremented (no write beyond buffer bounds) */
+    if (as_tracked_table_count != AS_MAX_TRACKED_TABLES)
+    {
+        as_tracked_table_count = saved_table_count;
+        as_tracked_frame_count = saved_frame_count;
+        spin_unlock_irqrestore(&as_validate_lock, vflags);
+        serial_write_string("[TEST] ERROR: as_tracked_table_count incremented beyond capacity\n");
+        return -1;
+    }
+
+    /* Verify duplicate table check takes precedence even when buffer is full */
+    if (as_track_table(0x1000ULL) != -1)
+    {
+        as_tracked_table_count = saved_table_count;
+        as_tracked_frame_count = saved_frame_count;
+        spin_unlock_irqrestore(&as_validate_lock, vflags);
+        serial_write_string("[TEST] ERROR: duplicate table check failed on full buffer\n");
+        return -1;
+    }
+
+    /* 2. Test user frame tracking buffer capacity & overflow rejection */
+    as_tracked_frame_count = 0;
+    for (uint64_t i = 0; i < AS_MAX_TRACKED_FRAMES; i++)
+    {
+        uint64_t fake_frame = 0x80000000ULL + (i + 1) * 0x1000ULL;
+        if (as_track_user_frame(fake_frame) != 0)
+        {
+            as_tracked_table_count = saved_table_count;
+            as_tracked_frame_count = saved_frame_count;
+            spin_unlock_irqrestore(&as_validate_lock, vflags);
+            serial_write_string("[TEST] ERROR: as_track_user_frame failed during filling\n");
+            return -1;
+        }
+    }
+
+    if (as_tracked_frame_count != AS_MAX_TRACKED_FRAMES)
+    {
+        as_tracked_table_count = saved_table_count;
+        as_tracked_frame_count = saved_frame_count;
+        spin_unlock_irqrestore(&as_validate_lock, vflags);
+        serial_write_string("[TEST] ERROR: as_tracked_frame_count mismatch\n");
+        return -1;
+    }
+
+    /* Attempt to track one more frame beyond capacity: MUST return -3 (overflow) */
+    int frame_overflow_res = as_track_user_frame(0xCAFEBABE000ULL);
+    if (frame_overflow_res != -3)
+    {
+        as_tracked_table_count = saved_table_count;
+        as_tracked_frame_count = saved_frame_count;
+        spin_unlock_irqrestore(&as_validate_lock, vflags);
+        serial_write_string("[TEST] ERROR: as_track_user_frame did not return -3 on full buffer\n");
+        return -1;
+    }
+
+    /* Verify count has not incremented (no write beyond buffer bounds) */
+    if (as_tracked_frame_count != AS_MAX_TRACKED_FRAMES)
+    {
+        as_tracked_table_count = saved_table_count;
+        as_tracked_frame_count = saved_frame_count;
+        spin_unlock_irqrestore(&as_validate_lock, vflags);
+        serial_write_string("[TEST] ERROR: as_tracked_frame_count incremented beyond capacity\n");
+        return -1;
+    }
+
+    /* Verify duplicate frame check takes precedence even when buffer is full */
+    if (as_track_user_frame(0x80000000ULL + 0x1000ULL) != -2)
+    {
+        as_tracked_table_count = saved_table_count;
+        as_tracked_frame_count = saved_frame_count;
+        spin_unlock_irqrestore(&as_validate_lock, vflags);
+        serial_write_string("[TEST] ERROR: duplicate frame check failed on full buffer\n");
+        return -1;
+    }
+
+    /* Verify table overlap check takes precedence even when buffer is full */
+    if (as_track_user_frame(0x1000ULL) != -1)
+    {
+        as_tracked_table_count = saved_table_count;
+        as_tracked_frame_count = saved_frame_count;
+        spin_unlock_irqrestore(&as_validate_lock, vflags);
+        serial_write_string("[TEST] ERROR: frame/table overlap check failed on full buffer\n");
+        return -1;
+    }
+
+    /* Restore tracking state */
+    as_tracked_table_count = saved_table_count;
+    as_tracked_frame_count = saved_frame_count;
+    spin_unlock_irqrestore(&as_validate_lock, vflags);
+
+    serial_write_string("[TEST] Tracking buffer overflow self-test -> OK\n");
+    return 0;
+}
+
+
+/*
+ * ============================================================
+ * Self-Test: Real reaper execution & fault handling
+ * ============================================================
+ *
+ * Genuinely executes scheduler_reap_zombie() across two failure
+ * classes:
+ *
+ * 1. Pre-validation failure:
+ *    The address space remains ACTIVE with mappings intact.
+ *    The reaper logs rejection and does NOT zero process->address_space.
+ *    Descriptor slot remains allocated in space_used[].
+ *    Subsequent fix & address_space_destroy() cleanly reclaims it.
+ *
+ * 2. Destructive phase failure / CORRUPT quarantine:
+ *    Teardown encounters a fault and space transitions to CORRUPT.
+ *    The reaper quarantines the space by zeroing process->address_space,
+ *    preventing further teardown attempts, while space_used[] preserves
+ *    the corrupt descriptor.
+ *    Deterministic manual recovery cleans test resources with 0 leak.
+ */
+
+int address_space_reaper_fault_self_test(void)
+{
+    cpu_t *cpu = cpu_current();
+    if (cpu == 0)
+    {
+        serial_write_string("[TEST] ERROR: reaper test has no current CPU\n");
+        return -1;
+    }
+
+    uint64_t initial_free = pmm_free_page_count();
+    thread_t *saved_reap = cpu->thread_to_reap;
+
+    /*
+     * ========================================================
+     * Scenario 1: Pre-validation failure through scheduler_reap_zombie()
+     * ========================================================
+     */
+    address_space_t *test_space1 = address_space_create();
+    if (test_space1 == 0)
+    {
+        serial_write_string("[TEST] ERROR: address_space_create failed in reaper test 1\n");
+        return -1;
+    }
+
+    uint64_t user_frame1 = pmm_alloc_page();
+    if (user_frame1 == 0)
+    {
+        address_space_destroy(test_space1);
+        serial_write_string("[TEST] ERROR: pmm_alloc_page failed in reaper test 1\n");
+        return -1;
+    }
+
+    if (address_space_map(test_space1, 0x0000000000400000ULL, user_frame1,
+                          VMM_PAGE_USER | VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE) != 0)
+    {
+        pmm_free_page(user_frame1);
+        address_space_destroy(test_space1);
+        serial_write_string("[TEST] ERROR: address_space_map failed in reaper test 1\n");
+        return -1;
+    }
+
+    /* Locate test_space1 descriptor slot in spaces[] */
+    uint64_t slot1 = ADDRESS_SPACE_MAX;
+    for (uint64_t i = 0; i < ADDRESS_SPACE_MAX; i++)
+    {
+        if (&spaces[i] == test_space1)
+        {
+            slot1 = i;
+            break;
+        }
+    }
+    if (slot1 >= ADDRESS_SPACE_MAX || !space_used[slot1])
+    {
+        address_space_unmap(test_space1, 0x0000000000400000ULL);
+        pmm_free_page(user_frame1);
+        address_space_destroy(test_space1);
+        serial_write_string("[TEST] ERROR: test_space1 slot not found\n");
+        return -1;
+    }
+
+    /* Inject pre-validation failure: set VMM_PAGE_LARGE (2 MiB huge page) in PD entry */
+    uint64_t *pml4_1 = table_from_physical(test_space1->pml4_physical);
+    uint64_t pdpt_phys1 = pml4_1[0] & ADDRESS_SPACE_PAGE_MASK;
+    uint64_t *pdpt1 = table_from_physical(pdpt_phys1);
+    uint64_t pd_phys1 = pdpt1[0] & ADDRESS_SPACE_PAGE_MASK;
+    uint64_t *pd1 = table_from_physical(pd_phys1);
+    pd1[2] |= VMM_PAGE_LARGE;
+
+    /* Set up test process and zombie thread */
+    process_t test_proc1;
+    for (uint64_t i = 0; i < sizeof(test_proc1); i++)
+        ((uint8_t *)&test_proc1)[i] = 0;
+    test_proc1.pid = 901;
+    test_proc1.state = PROCESS_RUNNING;
+    test_proc1.address_space = test_space1;
+    test_proc1.thread_count = 1;
+
+    thread_t test_thread1;
+    for (uint64_t i = 0; i < sizeof(test_thread1); i++)
+        ((uint8_t *)&test_thread1)[i] = 0;
+    test_thread1.tid = 901;
+    test_thread1.state = THREAD_ZOMBIE;
+    test_thread1.process = &test_proc1;
+    test_thread1.kernel_stack.active = 0;
+
+    /* Queue zombie onto CPU reaper and invoke scheduler_reap_zombie() */
+    cpu->thread_to_reap = &test_thread1;
+    scheduler_reap_zombie();
+
+    /* Assertions for Scenario 1 */
+    if (cpu->thread_to_reap != 0)
+    {
+        serial_write_string("[TEST] ERROR: thread_to_reap not consumed by reaper\n");
+        return -1;
+    }
+    if (test_proc1.thread_count != 0)
+    {
+        serial_write_string("[TEST] ERROR: thread_count not decremented to 0\n");
+        return -1;
+    }
+    if (test_proc1.state != PROCESS_ZOMBIE)
+    {
+        serial_write_string("[TEST] ERROR: process state not transitioned to PROCESS_ZOMBIE\n");
+        return -1;
+    }
+    /* Pre-validation failed: process->address_space must NOT be zeroed! */
+    if (test_proc1.address_space != test_space1)
+    {
+        serial_write_string("[TEST] ERROR: process->address_space zeroed on pre-validation failure!\n");
+        return -1;
+    }
+    if (test_space1->state != ADDRESS_SPACE_STATE_ACTIVE)
+    {
+        serial_write_string("[TEST] ERROR: address space state modified on pre-validation failure!\n");
+        return -1;
+    }
+    if (!space_used[slot1])
+    {
+        serial_write_string("[TEST] ERROR: space_used slot cleared on pre-validation failure!\n");
+        return -1;
+    }
+
+    /* Clean recovery: restore valid PD entry and destroy cleanly */
+    pd1[2] &= ~VMM_PAGE_LARGE;
+    if (address_space_destroy(test_space1) != ADDRESS_SPACE_DESTROY_OK)
+    {
+        serial_write_string("[TEST] ERROR: clean destroy failed after restoring PD\n");
+        return -1;
+    }
+    if (space_used[slot1] != 0)
+    {
+        serial_write_string("[TEST] ERROR: space_used slot not released after clean destroy\n");
+        return -1;
+    }
+    if (pmm_free_page_count() != initial_free)
+    {
+        serial_write_string("[TEST] ERROR: PMM leak after scenario 1 clean recovery!\n");
+        return -1;
+    }
+
+
+    /*
+     * ========================================================
+     * Scenario 2: Destructive phase fault & quarantine through scheduler_reap_zombie()
+     * ========================================================
+     */
+    address_space_t *test_space2 = address_space_create();
+    if (test_space2 == 0)
+    {
+        serial_write_string("[TEST] ERROR: address_space_create failed in reaper test 2\n");
+        return -1;
+    }
+
+    uint64_t user_frame2 = pmm_alloc_page();
+    if (user_frame2 == 0)
+    {
+        address_space_destroy(test_space2);
+        serial_write_string("[TEST] ERROR: pmm_alloc_page failed in reaper test 2\n");
+        return -1;
+    }
+
+    if (address_space_map(test_space2, 0x0000000000400000ULL, user_frame2,
+                          VMM_PAGE_USER | VMM_PAGE_PRESENT | VMM_PAGE_WRITABLE) != 0)
+    {
+        pmm_free_page(user_frame2);
+        address_space_destroy(test_space2);
+        serial_write_string("[TEST] ERROR: address_space_map failed in reaper test 2\n");
+        return -1;
+    }
+
+    uint64_t slot2 = ADDRESS_SPACE_MAX;
+    for (uint64_t i = 0; i < ADDRESS_SPACE_MAX; i++)
+    {
+        if (&spaces[i] == test_space2)
+        {
+            slot2 = i;
+            break;
+        }
+    }
+    if (slot2 >= ADDRESS_SPACE_MAX || !space_used[slot2])
+    {
+        address_space_unmap(test_space2, 0x0000000000400000ULL);
+        pmm_free_page(user_frame2);
+        address_space_destroy(test_space2);
+        serial_write_string("[TEST] ERROR: test_space2 slot not found\n");
+        return -1;
+    }
+
+    /* Save table pointers before fault injection for manual recovery */
+    uint64_t pml4_phys2 = test_space2->pml4_physical;
+    uint64_t *pml4_2 = table_from_physical(pml4_phys2);
+    uint64_t pdpt_phys2 = pml4_2[0] & ADDRESS_SPACE_PAGE_MASK;
+    uint64_t *pdpt2 = table_from_physical(pdpt_phys2);
+    uint64_t pd_phys2 = pdpt2[0] & ADDRESS_SPACE_PAGE_MASK;
+    uint64_t *pd2 = table_from_physical(pd_phys2);
+    uint64_t pt_user_phys2 = pd2[2] & ADDRESS_SPACE_PAGE_MASK;
+
+    /* Set up test process and zombie thread */
+    process_t test_proc2;
+    for (uint64_t i = 0; i < sizeof(test_proc2); i++)
+        ((uint8_t *)&test_proc2)[i] = 0;
+    test_proc2.pid = 902;
+    test_proc2.state = PROCESS_RUNNING;
+    test_proc2.address_space = test_space2;
+    test_proc2.thread_count = 1;
+
+    thread_t test_thread2;
+    for (uint64_t i = 0; i < sizeof(test_thread2); i++)
+        ((uint8_t *)&test_thread2)[i] = 0;
+    test_thread2.tid = 902;
+    test_thread2.state = THREAD_ZOMBIE;
+    test_thread2.process = &test_proc2;
+    test_thread2.kernel_stack.active = 0;
+
+    /* Arm destructive fault injection */
+    as_fault_inject_destructive = 1;
+
+    /* Queue zombie onto CPU reaper and invoke scheduler_reap_zombie() */
+    cpu->thread_to_reap = &test_thread2;
+    scheduler_reap_zombie();
+
+    /* Assertions for Scenario 2 */
+    if (cpu->thread_to_reap != 0)
+    {
+        serial_write_string("[TEST] ERROR: thread_to_reap not consumed in scenario 2\n");
+        return -1;
+    }
+    if (test_proc2.thread_count != 0)
+    {
+        serial_write_string("[TEST] ERROR: thread_count not decremented to 0 in scenario 2\n");
+        return -1;
+    }
+    if (test_proc2.state != PROCESS_ZOMBIE)
+    {
+        serial_write_string("[TEST] ERROR: process state not PROCESS_ZOMBIE in scenario 2\n");
+        return -1;
+    }
+    /* Destructive failure: address space must be marked CORRUPT */
+    if (test_space2->state != ADDRESS_SPACE_STATE_CORRUPT)
+    {
+        serial_write_string("[TEST] ERROR: test_space2 was not marked CORRUPT!\n");
+        return -1;
+    }
+    /* Reaper must quarantine: process->address_space must be zeroed to detach! */
+    if (test_proc2.address_space != 0)
+    {
+        serial_write_string("[TEST] ERROR: process->address_space not zeroed on CORRUPT space!\n");
+        return -1;
+    }
+    /* Descriptor slot in space_used[] must remain occupied (quarantined) */
+    if (!space_used[slot2])
+    {
+        serial_write_string("[TEST] ERROR: quarantined space slot was prematurely released!\n");
+        return -1;
+    }
+
+    /*
+     * Deterministic manual recovery of scenario 2 resources:
+     * pt_vga (at pd2[0]) was reclaimed before the injected fault.
+     * Free user frame, pt_user, pd, pdpt, and pml4.
+     */
+    pmm_free_page(user_frame2);
+    pmm_free_page(pt_user_phys2);
+    pmm_free_page(pd_phys2);
+    pmm_free_page(pdpt_phys2);
+    pmm_free_page(pml4_phys2);
+
+    /* Release quarantined descriptor */
+    space_used[slot2] = 0;
+    test_space2->pml4_physical = 0;
+    test_space2->state = ADDRESS_SPACE_STATE_ACTIVE;
+    test_space2->flags = 0;
+
+    if (pmm_free_page_count() != initial_free)
+    {
+        serial_write_string("[TEST] ERROR: PMM leak after scenario 2 manual recovery!\n");
+        return -1;
+    }
+
+    cpu->thread_to_reap = saved_reap;
+
+    serial_write_string("[TEST] Reaper real execution & fault handling -> OK\n");
+    return 0;
+}
+
+
+/*
+ * ============================================================
  * Initialization
  * ============================================================
  */
@@ -1033,6 +2502,12 @@ int address_space_init(void)
     kernel_space.pml4_physical =
         pml4_physical;
 
+    kernel_space.state =
+        ADDRESS_SPACE_STATE_ACTIVE;
+
+    kernel_space.flags =
+        0;
+
 
     current_space =
         &kernel_space;
@@ -1055,6 +2530,102 @@ int address_space_init(void)
          * We never switched CR3 during the test,
          * so the kernel address space is still active.
          */
+
+        current_space =
+            &kernel_space;
+
+        return -1;
+    }
+
+
+    /*
+     * Run address-space teardown & PMM accounting self-test.
+     */
+
+    if (address_space_teardown_self_test() != 0)
+    {
+        serial_write_string(
+            "AS: teardown self-test FAILED\n");
+
+        current_space =
+            &kernel_space;
+
+        return -1;
+    }
+
+
+    /*
+     * Run failure atomicity self-test (negative & all-or-nothing test).
+     */
+
+    if (address_space_failure_atomicity_self_test() != 0)
+    {
+        serial_write_string(
+            "AS: failure atomicity self-test FAILED\n");
+
+        current_space =
+            &kernel_space;
+
+        return -1;
+    }
+
+
+    /*
+     * Run topology validation self-test (duplicate tables, cycles, aliasing).
+     */
+
+    if (address_space_topology_validation_self_test() != 0)
+    {
+        serial_write_string(
+            "AS: topology validation self-test FAILED\n");
+
+        current_space =
+            &kernel_space;
+
+        return -1;
+    }
+
+
+    /*
+     * Run tracking buffer overflow self-test (capacity & overflow rejection).
+     */
+
+    if (address_space_tracking_buffer_overflow_self_test() != 0)
+    {
+        serial_write_string(
+            "AS: tracking buffer overflow self-test FAILED\n");
+
+        current_space =
+            &kernel_space;
+
+        return -1;
+    }
+
+
+    /*
+     * Run destructive fault handling self-test.
+     */
+
+    if (address_space_destructive_fault_self_test() != 0)
+    {
+        serial_write_string(
+            "AS: destructive fault self-test FAILED\n");
+
+        current_space =
+            &kernel_space;
+
+        return -1;
+    }
+
+
+    /*
+     * Run reaper unrecoverable fault self-test.
+     */
+
+    if (address_space_reaper_fault_self_test() != 0)
+    {
+        serial_write_string(
+            "AS: reaper fault self-test FAILED\n");
 
         current_space =
             &kernel_space;

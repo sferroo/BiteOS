@@ -4475,6 +4475,30 @@ test_log_ok(
 
 );
 
+test_log_ok(
+
+    "Address-space teardown"
+
+);
+
+test_log_ok(
+
+    "Address-space atomicity"
+
+);
+
+test_log_ok(
+
+    "Address-space topology"
+
+);
+
+test_log_ok(
+
+    "Address-space fault handling"
+
+);
+
 /*
 
  * ========================================================

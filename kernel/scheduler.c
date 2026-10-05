@@ -9,6 +9,7 @@
 #include "cpu.h"
 #include "spinlock.h"
 #include "smp.h"
+#include "kstack.h"
 
 extern volatile uint8_t scheduler_integrated_started;
 
@@ -1804,4 +1805,180 @@ uint64_t scheduler_cpu_load_percent(void)
     return
         (cpu->busy_ticks * 100ULL) /
         total;
+}
+
+
+/**
+ * ============================================================
+ * Per-CPU Deferred Reaper
+ * ============================================================
+ *
+ * Runs on the newly switched CPU context (new RSP, new CR3)
+ * immediately after context_switch_from_irq.
+ *
+ * Responsibilities:
+ * 1. Safely reclaims the kernel stack of a zombie thread
+ *    previously registered on this CPU via cpu->thread_to_reap.
+ * 2. Decrements the process thread_count.
+ * 3. Transitions process->state to PROCESS_ZOMBIE if thread_count
+ *    reaches 0.
+ *
+ * Safety guarantees:
+ * - Double reaping is prevented (thread_to_reap cleared immediately).
+ * - Idle threads and current thread are never reaped.
+ * - Thread must be in THREAD_ZOMBIE state.
+ * - Current execution RSP is strictly verified to NOT reside in the
+ *   zombie's kernel stack before destroying it.
+ */
+void scheduler_reap_zombie(void)
+{
+    cpu_t *cpu = cpu_current();
+    if (cpu == 0)
+    {
+        return;
+    }
+
+    thread_t *zombie = cpu->thread_to_reap;
+    if (zombie == 0)
+    {
+        return;
+    }
+
+    /* 1. Consume immediately to prevent double reaping */
+    cpu->thread_to_reap = 0;
+
+    /* 2. Context switch completed */
+    serial_write_string("[REAPER] context switch completed\n");
+
+    /* 3. Safety validation */
+    if (zombie == cpu->current)
+    {
+        serial_write_string("[REAPER] ERROR: attempt to reap current thread\n");
+        return;
+    }
+
+    if (zombie == cpu->idle || zombie->is_idle)
+    {
+        serial_write_string("[REAPER] ERROR: attempt to reap idle thread\n");
+        return;
+    }
+
+    if (zombie->state == THREAD_UNUSED)
+    {
+        serial_write_string("[REAPER] ERROR: thread already THREAD_UNUSED\n");
+        return;
+    }
+
+    if (zombie->state != THREAD_ZOMBIE)
+    {
+        serial_write_string("[REAPER] ERROR: thread not in THREAD_ZOMBIE state\n");
+        return;
+    }
+
+    /* 4. Verify stack safety: RSP must not reside in zombie stack */
+    uint64_t current_rsp;
+    __asm__ __volatile__("mov %%rsp, %0" : "=r"(current_rsp));
+
+    uint64_t z_base = zombie->kernel_stack.virtual_base;
+    uint64_t z_top = zombie->kernel_stack.virtual_top;
+
+    if (zombie->kernel_stack.active)
+    {
+        if (current_rsp >= z_base && current_rsp <= z_top)
+        {
+            serial_write_string("[REAPER] PANIC: current RSP inside zombie stack!\n");
+            for (;;)
+            {
+                __asm__ __volatile__("cli\nhlt");
+            }
+        }
+    }
+
+    /* 5. Reclaim kernel stack */
+    if (zombie->kernel_stack.active)
+    {
+        if (kstack_destroy(&zombie->kernel_stack) != 0)
+        {
+            serial_write_string("[REAPER] ERROR: kstack_destroy failed\n");
+            return;
+        }
+
+        serial_write_string("[REAPER] kernel stack reclaimed\n");
+    }
+
+    /* 6. Thread accounting */
+    if (zombie->process != 0)
+    {
+        if (zombie->process->thread_count > 0)
+        {
+            zombie->process->thread_count--;
+            serial_write_string("[REAPER] thread_count decremented\n");
+        }
+
+        if (zombie->process->thread_count == 0)
+        {
+            zombie->process->state = PROCESS_ZOMBIE;
+
+            if (zombie->process->address_space != 0)
+            {
+                uint64_t current_cr3;
+                __asm__ __volatile__("mov %%cr3, %0" : "=r"(current_cr3));
+                current_cr3 &= 0x000FFFFFFFFFF000ULL;
+
+                uint64_t target_pml4 = zombie->process->address_space->pml4_physical & 0x000FFFFFFFFFF000ULL;
+
+                /*
+                 * Invariants before address space teardown:
+                 * 1. Local CPU CR3 is not the space being destroyed (context switch already switched CR3).
+                 * 2. The process has no other living threads (thread_count == 0).
+                 * 3. BiteOS SMP architecture: all threads of this process have exited, been removed
+                 *    from runqueues with affinity_mask = 0, and their CPUs switched away.
+                 *    No other CPU can be running on this address space.
+                 */
+                if (current_cr3 == target_pml4)
+                {
+                    serial_write_string("[REAPER] BLOCKED: target address space active on local CPU CR3\n");
+                }
+                else
+                {
+                    int destroy_res = address_space_destroy(zombie->process->address_space);
+                    if (destroy_res == ADDRESS_SPACE_DESTROY_OK)
+                    {
+                        zombie->process->address_space = 0;
+                        serial_write_string("[REAPER] address space reclaimed\n");
+                    }
+                    else if (destroy_res == ADDRESS_SPACE_DESTROY_ERR_PREVALID)
+                    {
+                        /*
+                         * Pre-validation failed: address space remains ACTIVE with all
+                         * mappings intact and descriptor still allocated in space_used[].
+                         * Do NOT silently zero zombie->process->address_space.
+                         * The process reference is preserved so the active resources
+                         * remain tracked and visible, rather than leaked or hidden.
+                         */
+                        serial_write_string("[REAPER] address space teardown rejected (pre-validation failed, space remains ACTIVE)\n");
+                    }
+                    else if (destroy_res == ADDRESS_SPACE_DESTROY_ERR_CORRUPT)
+                    {
+                        /*
+                         * Destructive failure: address space is marked CORRUPT.
+                         * Quarantine the space: detach process pointer to protect against
+                         * subsequent cleanup or duplicate teardown attempts, while keeping
+                         * the descriptor allocated in space_used[] with state=CORRUPT.
+                         */
+                        serial_write_string("[REAPER] ERROR: address space corrupt during teardown (space quarantined)\n");
+                        zombie->process->address_space = 0;
+                    }
+                    else if (destroy_res == ADDRESS_SPACE_DESTROY_ERR_BUSY_CR3)
+                    {
+                        serial_write_string("[REAPER] BLOCKED: target address space active on local CPU CR3\n");
+                    }
+                    else
+                    {
+                        serial_write_string("[REAPER] ERROR: address space destroy rejected (invalid or already in teardown)\n");
+                    }
+                }
+            }
+        }
+    }
 }

@@ -201,6 +201,9 @@ void thread_init(void)
 
         thread_table[i].is_idle =
             0;
+
+        thread_table[i].exit_code =
+            0;
     }
 
 
@@ -404,6 +407,14 @@ thread_t *thread_create(
     slot->is_idle =
         0;
 
+    slot->exit_code =
+        0;
+
+    if (process != 0)
+    {
+        process->thread_count++;
+    }
+
 
     serial_write_string(
         "THREAD: created\n"
@@ -497,6 +508,14 @@ int thread_destroy(
      * Clear descriptor.
      */
 
+    if (thread->process != 0)
+    {
+        if (thread->process->thread_count > 0)
+        {
+            thread->process->thread_count--;
+        }
+    }
+
     thread->tid =
         0;
 
@@ -506,6 +525,10 @@ int thread_destroy(
 
 
     thread->process =
+        0;
+
+
+    thread->exit_code =
         0;
 
 

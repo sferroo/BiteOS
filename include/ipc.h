@@ -127,4 +127,8 @@ int ipc_self_test(void);
 
 int ipc_rendezvous_real_setup(void);
 
+void ipc_cleanup_thread(
+    thread_t *thread
+);
+
 #endif
