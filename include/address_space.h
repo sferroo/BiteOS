@@ -41,7 +41,7 @@ int address_space_init(void);
 #define ADDRESS_SPACE_DESTROY_OK             0
 #define ADDRESS_SPACE_DESTROY_ERR_PREVALID  -1  /* Pre-validation rejected, space remains ACTIVE */
 #define ADDRESS_SPACE_DESTROY_ERR_CORRUPT   -2  /* Destructive failure, space marked CORRUPT */
-#define ADDRESS_SPACE_DESTROY_ERR_BUSY_CR3  -3  /* Active on local CR3 */
+#define ADDRESS_SPACE_DESTROY_ERR_BUSY_CR3  -3  /* Active on any online CPU */
 #define ADDRESS_SPACE_DESTROY_ERR_INVALID   -4  /* Null, kernel space, or invalid descriptor */
 
 address_space_t *address_space_create(void);

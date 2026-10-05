@@ -1015,11 +1015,43 @@ int address_space_destroy(
         spin_unlock_irqrestore(&as_table_lock, table_flags);
     }
 
-    if (space == *current_space_slot())
-        return ADDRESS_SPACE_DESTROY_ERR_BUSY_CR3;
+    /*
+     * Reject destroy if ANY online CPU still has this space as
+     * current. After f658510 each CPU tracks its active space in
+     * current_spaces[]; checking only *current_space_slot() /
+     * local CR3 left a hole where a remote CPU could still be on
+     * this PML4 while reclaim frees its tables (BH SUSPECT S3).
+     *
+     * Iterate like tlb_count_targets: cpu_get + online only.
+     * Remote hardware CR3 is not readable here; current_spaces[]
+     * is the software equivalent updated on every CR3 switch.
+     */
+    {
+        uint64_t i;
+
+        for (i = 0; i < CPU_MAX; ++i)
+        {
+            cpu_t *cpu =
+                cpu_get(i);
+
+            if (cpu == 0)
+                continue;
+
+            if (!cpu->online)
+                continue;
+
+            if (current_spaces[cpu->id] == space)
+            {
+                serial_write_string(
+                    "AS: destroy rejected (space current on an online CPU)\n");
+                return ADDRESS_SPACE_DESTROY_ERR_BUSY_CR3;
+            }
+        }
+    }
 
     /*
-     * Safety check: reject destruction if active on local CR3.
+     * Belt-and-suspenders: reject if local hardware CR3 still
+     * matches (software tracking lag / bypass of set_current).
      */
     uint64_t current_cr3 = get_current_cr3();
     if (current_cr3 == (space->pml4_physical & ADDRESS_SPACE_PAGE_MASK))
