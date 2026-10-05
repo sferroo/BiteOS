@@ -6,6 +6,7 @@
 #include "context.h"
 #include "vmm.h"
 #include "cpu.h"
+#include "spinlock.h"
 
 
 /*
@@ -17,6 +18,12 @@
 static thread_t thread_table[
     THREAD_MAX
 ];
+
+/*
+ * Protects thread_table slot claim/release and next_tid.
+ * Claim under this lock, drop it before kstack_create (VMM/PMM).
+ */
+static spinlock_t thread_table_lock = SPINLOCK_INITIALIZER;
 
 
 /*
@@ -238,12 +245,14 @@ thread_t *thread_create(
 
     /*
      * ========================================================
-     * Find free descriptor
+     * Claim free descriptor under thread_table_lock
      * ========================================================
      */
 
     thread_t *slot = 0;
 
+    uint64_t table_flags =
+        spin_lock_irqsave(&thread_table_lock);
 
     for (
         uint64_t i = 0;
@@ -266,6 +275,8 @@ thread_t *thread_create(
 
     if (slot == 0)
     {
+        spin_unlock_irqrestore(&thread_table_lock, table_flags);
+
         serial_write_string(
             "THREAD: thread table full\n"
         );
@@ -273,12 +284,6 @@ thread_t *thread_create(
         return 0;
     }
 
-
-    /*
-     * ========================================================
-     * Allocate TID
-     * ========================================================
-     */
 
     uint64_t tid =
         next_tid++;
@@ -289,6 +294,26 @@ thread_t *thread_create(
         tid =
             next_tid++;
     }
+
+    /*
+     * Exclusive claim: non-UNUSED + tid published so destroy
+     * can detect a live slot; create will not re-pick.
+     */
+    slot->tid = tid;
+    slot->state = THREAD_READY;
+    slot->process = 0;
+    slot->context = 0;
+    slot->entry = 0;
+    slot->kernel_stack.active = 0;
+    slot->priority = 0;
+    slot->runqueue_next = 0;
+    slot->runqueue_prev = 0;
+    slot->runqueue_linked = 0;
+    slot->affinity_mask = 0x1ULL;
+    slot->is_idle = 0;
+    slot->exit_code = 0;
+
+    spin_unlock_irqrestore(&thread_table_lock, table_flags);
 
 
     /*
@@ -303,6 +328,12 @@ thread_t *thread_create(
         ) != 0
     )
     {
+        table_flags =
+            spin_lock_irqsave(&thread_table_lock);
+        slot->tid = 0;
+        slot->state = THREAD_UNUSED;
+        spin_unlock_irqrestore(&thread_table_lock, table_flags);
+
         serial_write_string(
             "THREAD: kernel stack creation FAILED\n"
         );
@@ -342,61 +373,38 @@ thread_t *thread_create(
 
     /*
      * ========================================================
-     * Initialize descriptor
+     * Publish descriptor fields
      * ========================================================
      */
+
+    table_flags =
+        spin_lock_irqsave(&thread_table_lock);
 
     slot->tid =
         tid;
 
-
     slot->state =
         THREAD_READY;
-
 
     slot->process =
         process;
 
-
     slot->context =
         context;
-
 
     slot->entry =
         (void (*)(void))
         (uintptr_t)
         process->entry_point;
 
-
-    /*
-     * ========================================================
-     * Scheduler configuration
-     * ========================================================
-     *
-     * Default:
-     *
-     *     priority = 0
-     *
-     * Higher numeric values mean lower priority.
-     *
-     * We can later expose:
-     *
-     *     thread_set_priority()
-     *
-     * to userspace/kernel subsystems.
-     */
-
     slot->priority =
         0;
-
 
     slot->runqueue_next =
         0;
 
-
     slot->runqueue_prev =
         0;
-
 
     slot->runqueue_linked =
         0;
@@ -410,10 +418,9 @@ thread_t *thread_create(
     slot->exit_code =
         0;
 
-    if (process != 0)
-    {
-        process->thread_count++;
-    }
+    spin_unlock_irqrestore(&thread_table_lock, table_flags);
+
+    process_note_thread_born(process);
 
 
     serial_write_string(
@@ -423,6 +430,7 @@ thread_t *thread_create(
 
     return slot;
 }
+
 
 
 /*
@@ -438,12 +446,27 @@ int thread_destroy(
     if (thread == 0)
         return -1;
 
+    process_t *owner = 0;
+    int stack_active = 0;
+
+    uint64_t table_flags =
+        spin_lock_irqsave(&thread_table_lock);
 
     if (
         thread->state ==
         THREAD_UNUSED
     )
     {
+        spin_unlock_irqrestore(&thread_table_lock, table_flags);
+        return -1;
+    }
+
+    /*
+     * Destroy claim: tid == 0 means another CPU owns teardown.
+     */
+    if (thread->tid == 0)
+    {
+        spin_unlock_irqrestore(&thread_table_lock, table_flags);
         return -1;
     }
 
@@ -457,6 +480,8 @@ int thread_destroy(
         thread_current()
     )
     {
+        spin_unlock_irqrestore(&thread_table_lock, table_flags);
+
         serial_write_string(
             "THREAD: cannot destroy current thread\n"
         );
@@ -473,6 +498,8 @@ int thread_destroy(
         thread->runqueue_linked != 0
     )
     {
+        spin_unlock_irqrestore(&thread_table_lock, table_flags);
+
         serial_write_string(
             "THREAD: cannot destroy queued thread\n"
         );
@@ -480,14 +507,20 @@ int thread_destroy(
         return -1;
     }
 
+    owner = thread->process;
+    thread->process = 0;
+    thread->tid = 0;
+    stack_active = thread->kernel_stack.active;
+    /* Keep state non-UNUSED until stack reclaim finishes. */
+
+    spin_unlock_irqrestore(&thread_table_lock, table_flags);
+
 
     /*
      * Destroy kernel stack.
      */
 
-    if (
-        thread->kernel_stack.active
-    )
+    if (stack_active)
     {
         if (
             kstack_destroy(
@@ -499,58 +532,50 @@ int thread_destroy(
                 "THREAD: kernel stack destroy FAILED\n"
             );
 
+            table_flags =
+                spin_lock_irqsave(&thread_table_lock);
+            thread->process = owner;
+            thread->state = THREAD_ZOMBIE;
+            spin_unlock_irqrestore(&thread_table_lock, table_flags);
+
             return -1;
         }
     }
 
 
-    /*
-     * Clear descriptor.
-     */
+    if (owner != 0)
+        process_note_thread_gone(owner);
 
-    if (thread->process != 0)
-    {
-        if (thread->process->thread_count > 0)
-        {
-            thread->process->thread_count--;
-        }
-    }
+
+    table_flags =
+        spin_lock_irqsave(&thread_table_lock);
 
     thread->tid =
         0;
 
-
     thread->state =
         THREAD_UNUSED;
-
 
     thread->process =
         0;
 
-
     thread->exit_code =
         0;
-
 
     thread->context =
         0;
 
-
     thread->entry =
         0;
-
 
     thread->priority =
         0;
 
-
     thread->runqueue_next =
         0;
 
-
     thread->runqueue_prev =
         0;
-
 
     thread->runqueue_linked =
         0;
@@ -561,9 +586,12 @@ int thread_destroy(
     thread->is_idle =
         0;
 
+    spin_unlock_irqrestore(&thread_table_lock, table_flags);
+
 
     return 0;
 }
+
 
 
 /*
@@ -579,6 +607,10 @@ thread_t *thread_get(
     if (tid == 0)
         return 0;
 
+    thread_t *found = 0;
+
+    uint64_t table_flags =
+        spin_lock_irqsave(&thread_table_lock);
 
     for (
         uint64_t i = 0;
@@ -589,18 +621,21 @@ thread_t *thread_get(
         if (
             thread_table[i].state !=
                 THREAD_UNUSED &&
-            thread_table[i].tid ==
-                tid
+            thread_table[i].tid == tid
         )
         {
-            return
-                &thread_table[i];
+            found = &thread_table[i];
+            break;
         }
     }
 
+    spin_unlock_irqrestore(&thread_table_lock, table_flags);
 
-    return 0;
+    return found;
 }
+
+
+
 
 
 /*

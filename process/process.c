@@ -3,6 +3,7 @@
 #include "process.h"
 #include "pmm.h"
 #include "serial.h"
+#include "spinlock.h"
 
 
 /*
@@ -12,6 +13,16 @@
  */
 
 static process_t process_table[PROCESS_MAX];
+
+/*
+ * Protects process_table slot claim/release, next_pid, and
+ * thread_count / state transitions that publish across CPUs.
+ *
+ * Ordering vs memory locks: take process_table_lock only while
+ * NOT holding heap/as_table/vmm/pmm locks. Claim the slot, drop
+ * this lock, then allocate address-space / pages.
+ */
+static spinlock_t process_table_lock = SPINLOCK_INITIALIZER;
 
 
 /*
@@ -106,12 +117,14 @@ process_t *process_create(
 {
     /*
      * --------------------------------------------------------
-     * Find free process slot.
+     * Claim a free process slot under process_table_lock
+     * before any PMM / address-space work (TOCTOU fix).
      * --------------------------------------------------------
      */
 
     process_t *slot = 0;
-
+    uint64_t table_flags =
+        spin_lock_irqsave(&process_table_lock);
 
     for (uint64_t i = 0;
          i < PROCESS_MAX;
@@ -121,20 +134,35 @@ process_t *process_create(
             PROCESS_UNUSED)
         {
             slot = &process_table[i];
-
             break;
         }
     }
 
-
     if (slot == 0)
     {
+        spin_unlock_irqrestore(&process_table_lock, table_flags);
+
         serial_write_string(
             "PROCESS: process table full\n"
         );
 
         return 0;
     }
+
+    /*
+     * Exclusive claim: non-UNUSED + pid 0 until publish.
+     * process_get ignores pid 0; create will not re-pick.
+     */
+    slot->pid = 0;
+    slot->state = PROCESS_READY;
+    slot->address_space = 0;
+    slot->kernel_stack_physical = 0;
+    slot->entry_point = 0;
+    slot->exit_code = 0;
+    slot->thread_count = 0;
+    slot->exit_code_set = 0;
+
+    spin_unlock_irqrestore(&process_table_lock, table_flags);
 
 
     /*
@@ -149,6 +177,12 @@ process_t *process_create(
 
     if (space == 0)
     {
+        table_flags =
+            spin_lock_irqsave(&process_table_lock);
+        slot->state = PROCESS_UNUSED;
+        slot->pid = 0;
+        spin_unlock_irqrestore(&process_table_lock, table_flags);
+
         serial_write_string(
             "PROCESS: address space creation FAILED\n"
         );
@@ -161,17 +195,6 @@ process_t *process_create(
      * --------------------------------------------------------
      * Allocate kernel stack page.
      * --------------------------------------------------------
-     *
-     * Current implementation uses one physical page.
-     *
-     * Later:
-     *
-     *     multiple pages
-     *     virtual mapping
-     *     guard page
-     *     stack pointer
-     *
-     * will be implemented.
      */
 
     uint64_t kernel_stack =
@@ -180,12 +203,18 @@ process_t *process_create(
 
     if (kernel_stack == 0)
     {
-        serial_write_string(
-            "PROCESS: kernel stack allocation FAILED\n"
-        );
-
         address_space_destroy(
             space
+        );
+
+        table_flags =
+            spin_lock_irqsave(&process_table_lock);
+        slot->state = PROCESS_UNUSED;
+        slot->pid = 0;
+        spin_unlock_irqrestore(&process_table_lock, table_flags);
+
+        serial_write_string(
+            "PROCESS: kernel stack allocation FAILED\n"
         );
 
         return 0;
@@ -194,30 +223,21 @@ process_t *process_create(
 
     /*
      * --------------------------------------------------------
-     * Allocate PID.
+     * Publish PID and resources under the table lock.
      * --------------------------------------------------------
      */
 
+    table_flags =
+        spin_lock_irqsave(&process_table_lock);
+
     uint64_t pid =
         next_pid++;
-
-
-    /*
-     * Avoid PID zero.
-     */
 
     if (pid == 0)
     {
         pid =
             next_pid++;
     }
-
-
-    /*
-     * --------------------------------------------------------
-     * Initialize process descriptor.
-     * --------------------------------------------------------
-     */
 
     slot->pid =
         pid;
@@ -243,6 +263,8 @@ process_t *process_create(
     slot->exit_code_set =
         0;
 
+    spin_unlock_irqrestore(&process_table_lock, table_flags);
+
 
     serial_write_string(
         "PROCESS: created\n"
@@ -251,6 +273,7 @@ process_t *process_create(
 
     return slot;
 }
+
 
 
 /*
@@ -266,21 +289,34 @@ int process_destroy(
     if (process == 0)
         return -1;
 
+    address_space_t *space = 0;
+    uint64_t kernel_stack = 0;
+
+    uint64_t table_flags =
+        spin_lock_irqsave(&process_table_lock);
 
     if (process->state ==
         PROCESS_UNUSED)
     {
+        spin_unlock_irqrestore(&process_table_lock, table_flags);
         return -1;
     }
 
-
     /*
-     * We cannot destroy the logical current process.
+     * Destroy claim: pid == 0 means another CPU already owns
+     * teardown (or create never published).
      */
+    if (process->pid == 0)
+    {
+        spin_unlock_irqrestore(&process_table_lock, table_flags);
+        return -1;
+    }
 
     if (process ==
         current_process)
     {
+        spin_unlock_irqrestore(&process_table_lock, table_flags);
+
         serial_write_string(
             "PROCESS: cannot destroy current process\n"
         );
@@ -288,79 +324,77 @@ int process_destroy(
         return -1;
     }
 
+    space = process->address_space;
+    kernel_stack = process->kernel_stack_physical;
 
-    /*
-     * --------------------------------------------------------
-     * Destroy address space.
-     * --------------------------------------------------------
-     */
+    process->address_space = 0;
+    process->kernel_stack_physical = 0;
+    process->pid = 0;
+    /* Keep state non-UNUSED until resources are freed. */
 
-    if (process->address_space != 0)
+    spin_unlock_irqrestore(&process_table_lock, table_flags);
+
+
+    if (space != 0)
     {
         if (address_space_destroy(
-                process->address_space) != 0)
+                space) != 0)
         {
             serial_write_string(
                 "PROCESS: address space destroy FAILED\n"
             );
 
+            table_flags =
+                spin_lock_irqsave(&process_table_lock);
+            process->address_space = space;
+            process->kernel_stack_physical = kernel_stack;
+            /* Leave pid 0 — quarantine incomplete destroy. */
+            process->state = PROCESS_ZOMBIE;
+            spin_unlock_irqrestore(&process_table_lock, table_flags);
+
             return -1;
         }
     }
 
 
-    /*
-     * --------------------------------------------------------
-     * Free kernel stack page.
-     * --------------------------------------------------------
-     */
-
-    if (process->kernel_stack_physical != 0)
+    if (kernel_stack != 0)
     {
         if (pmm_free_page(
-                process->kernel_stack_physical) != 0)
+                kernel_stack) != 0)
         {
             serial_write_string(
                 "PROCESS: kernel stack free FAILED\n"
             );
 
+            table_flags =
+                spin_lock_irqsave(&process_table_lock);
+            process->kernel_stack_physical = kernel_stack;
+            process->state = PROCESS_ZOMBIE;
+            spin_unlock_irqrestore(&process_table_lock, table_flags);
+
             return -1;
         }
     }
 
 
-    /*
-     * --------------------------------------------------------
-     * Clear process descriptor.
-     * --------------------------------------------------------
-     */
+    table_flags =
+        spin_lock_irqsave(&process_table_lock);
 
     process->pid = 0;
+    process->state = PROCESS_UNUSED;
+    process->address_space = 0;
+    process->kernel_stack_physical = 0;
+    process->entry_point = 0;
+    process->exit_code = 0;
+    process->thread_count = 0;
+    process->exit_code_set = 0;
 
-    process->state =
-        PROCESS_UNUSED;
-
-    process->address_space =
-        0;
-
-    process->kernel_stack_physical =
-        0;
-
-    process->entry_point =
-        0;
-
-    process->exit_code =
-        0;
-
-    process->thread_count =
-        0;
-
-    process->exit_code_set =
-        0;
+    spin_unlock_irqrestore(&process_table_lock, table_flags);
 
 
     return 0;
 }
+
 
 
 /*
@@ -376,6 +410,10 @@ process_t *process_get(
     if (pid == 0)
         return 0;
 
+    process_t *found = 0;
+
+    uint64_t table_flags =
+        spin_lock_irqsave(&process_table_lock);
 
     for (uint64_t i = 0;
          i < PROCESS_MAX;
@@ -385,13 +423,16 @@ process_t *process_get(
             PROCESS_UNUSED &&
             process_table[i].pid == pid)
         {
-            return &process_table[i];
+            found = &process_table[i];
+            break;
         }
     }
 
+    spin_unlock_irqrestore(&process_table_lock, table_flags);
 
-    return 0;
+    return found;
 }
+
 
 
 /*
@@ -426,18 +467,20 @@ int process_set_current(
     if (process == 0)
         return -1;
 
+    uint64_t table_flags =
+        spin_lock_irqsave(&process_table_lock);
 
     if (process->state ==
-        PROCESS_UNUSED)
+        PROCESS_UNUSED ||
+        process->pid == 0)
     {
+        spin_unlock_irqrestore(&process_table_lock, table_flags);
         return -1;
     }
-
 
     /*
      * Return previous process to READY.
      */
-
     if (current_process != 0 &&
         current_process != process &&
         current_process->state ==
@@ -447,43 +490,30 @@ int process_set_current(
             PROCESS_READY;
     }
 
-
     current_process =
         process;
-
 
     process->state =
         PROCESS_RUNNING;
 
+    spin_unlock_irqrestore(&process_table_lock, table_flags);
 
     return 0;
 }
 
-
-/*
- * ============================================================
- * process_clear_current
- * ============================================================
- */
 
 int process_clear_current(void)
 {
-    if (current_process != 0)
-    {
-        if (current_process->state ==
-            PROCESS_RUNNING)
-        {
-            current_process->state =
-                PROCESS_READY;
-        }
-    }
-
+    uint64_t table_flags =
+        spin_lock_irqsave(&process_table_lock);
 
     current_process = 0;
 
+    spin_unlock_irqrestore(&process_table_lock, table_flags);
 
     return 0;
 }
+
 
 
 /*
@@ -491,6 +521,55 @@ int process_clear_current(void)
  * process_dump
  * ============================================================
  */
+
+void process_note_thread_born(
+    process_t *process
+)
+{
+    if (process == 0)
+        return;
+
+    uint64_t table_flags =
+        spin_lock_irqsave(&process_table_lock);
+
+    if (process->state != PROCESS_UNUSED &&
+        process->pid != 0)
+    {
+        process->thread_count++;
+    }
+
+    spin_unlock_irqrestore(&process_table_lock, table_flags);
+}
+
+
+uint32_t process_note_thread_gone(
+    process_t *process
+)
+{
+    uint32_t remaining = 0;
+
+    if (process == 0)
+        return 0;
+
+    uint64_t table_flags =
+        spin_lock_irqsave(&process_table_lock);
+
+    if (process->state != PROCESS_UNUSED)
+    {
+        if (process->thread_count > 0)
+            process->thread_count--;
+
+        remaining = process->thread_count;
+
+        if (remaining == 0)
+            process->state = PROCESS_ZOMBIE;
+    }
+
+    spin_unlock_irqrestore(&process_table_lock, table_flags);
+
+    return remaining;
+}
+
 
 void process_dump(
     process_t *process

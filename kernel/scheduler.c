@@ -1914,19 +1914,16 @@ void scheduler_reap_zombie(void)
         serial_write_string("[REAPER] kernel stack reclaimed\n");
     }
 
-    /* 6. Thread accounting */
+    /* 6. Thread accounting (SMP-safe via process_table_lock) */
     if (zombie->process != 0)
     {
-        if (zombie->process->thread_count > 0)
-        {
-            zombie->process->thread_count--;
-            serial_write_string("[REAPER] thread_count decremented\n");
-        }
+        uint32_t remaining =
+            process_note_thread_gone(zombie->process);
 
-        if (zombie->process->thread_count == 0)
-        {
-            zombie->process->state = PROCESS_ZOMBIE;
+        serial_write_string("[REAPER] thread_count decremented\n");
 
+        if (remaining == 0)
+        {
             if (zombie->process->address_space != 0)
             {
                 uint64_t current_cr3;

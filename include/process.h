@@ -150,6 +150,22 @@ void process_dump(
 
 
 /*
+ * Thread accounting (SMP-safe under process_table_lock).
+ */
+void process_note_thread_born(
+    process_t *process
+);
+
+/*
+ * Decrement thread_count. When it reaches 0 the process state
+ * becomes PROCESS_ZOMBIE. Returns the remaining thread_count.
+ */
+uint32_t process_note_thread_gone(
+    process_t *process
+);
+
+
+/*
  * Process Manager self-test.
  */
 int process_self_test(void);
