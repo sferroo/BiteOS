@@ -805,6 +805,20 @@ static void ipc_rendezvous_sender_entry(void)
 int ipc_rendezvous_real_setup(void)
 {
     /*
+     * Cross-CPU rendezvous pins sender on CPU0 and receiver on
+     * CPU1. Skip cleanly when fewer than two CPUs are online —
+     * same harness style as SCHED-AFFINITY / SCHED-MIGRATION —
+     * instead of reporting setup FAILED / kernel_halt().
+     */
+    if (cpu_online_count() < 2ULL)
+    {
+        serial_write_string(
+            "[IPC-RENDEZVOUS] SKIPPED: need >=2 online CPUs\n"
+        );
+        return 0;
+    }
+
+    /*
      * 1. Create Process A (Sender) and Process B (Receiver)
      */
     ipc_proc_sender = process_create(USER_CODE_BASE);

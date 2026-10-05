@@ -47,9 +47,17 @@
  * ============================================================
  * Configuration
  * ============================================================
+ *
+ * KSTACK_MAX bounds the VA slot pool. Align with THREAD_MAX
+ * (include/thread.h: 256): every thread owns one kernel stack,
+ * and self-test / idle / AP bring-up allocate many stacks before
+ * any reclaim. Monotonic slot bump (no freelist yet) — destroy
+ * frees physical pages but does not return the VA slot; capacity
+ * must therefore cover peak concurrent + churn under -smp CPU_MAX.
+ * Exhaustion returns -1 with an explicit serial message (no panic).
  */
 
-#define KSTACK_MAX 32ULL
+#define KSTACK_MAX 256ULL
 
 
 /*
