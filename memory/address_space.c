@@ -94,13 +94,15 @@ static uint8_t space_used[
 /*
  * Address-space descriptor table lock.
  *
- * Protects spaces[] / space_used[] claim and release against the
- * SMP reaper (address_space_destroy -> pmm_free) racing process
- * create (address_space_create).
+ * Protects spaces[] / space_used[] claim, release, and PML4
+ * publish/unpublish against the SMP reaper
+ * (address_space_destroy -> pmm_free) and share_kernel_mapping
+ * racing process create (address_space_create).
  *
- * IRQ-safe. Held across slot claim/release and the ACTIVE->TEARDOWN
- * destroy claim (after validate). Not held across the long
- * reclaim walk (that path uses as_validate_lock then PMM/VMM).
+ * IRQ-safe. Held across slot claim/release, create copy+publish,
+ * create late-fail unpublish, and the ACTIVE->TEARDOWN destroy
+ * claim (after validate). Not held across the long reclaim walk
+ * (that path uses as_validate_lock then PMM/VMM).
  *
  * Ordering: heap_lock -> as_table_lock -> vmm_lock -> pmm_lock.
  * as_validate_lock is independent of as_table_lock; never acquire
@@ -335,12 +337,21 @@ address_space_t *address_space_create(void)
 
 
     /*
-     * Copy kernel / Direct Map mappings.
+     * Copy kernel higher-half mappings and publish PML4 under
+     * as_table_lock so share_kernel_mapping cannot skip this
+     * claimed slot mid-copy (lost update) and so ACTIVE slots
+     * always expose a live pml4_physical for share's critical
+     * section. Lock order: as_table_lock -> vmm_lock.
      */
+
+    table_flags =
+        spin_lock_irqsave(&as_table_lock);
 
     if (copy_kernel_mappings(
             pml4_physical) != 0)
     {
+        spin_unlock_irqrestore(&as_table_lock, table_flags);
+
         pmm_free_page(
             pml4_physical);
 
@@ -354,12 +365,6 @@ address_space_t *address_space_create(void)
         return 0;
     }
 
-
-    /*
-     * Publish PML4 on the already-claimed descriptor before
-     * installing the explicit low-half kernel mapping.
-     */
-
     spaces[slot].pml4_physical =
         pml4_physical;
 
@@ -369,6 +374,8 @@ address_space_t *address_space_create(void)
     spaces[slot].flags =
         0;
 
+    spin_unlock_irqrestore(&as_table_lock, table_flags);
+
 
     /*
      * Install minimal kernel low-half mappings.
@@ -377,16 +384,20 @@ address_space_t *address_space_create(void)
     if (map_kernel_low_mappings(
             &spaces[slot]) != 0)
     {
+        /*
+         * Unpublish under as_table_lock before freeing the PML4
+         * so share cannot observe an ACTIVE slot whose frame is
+         * already back in PMM (publish-then-free unlocked).
+         */
+        table_flags = spin_lock_irqsave(&as_table_lock);
         spaces[slot].pml4_physical = 0;
         spaces[slot].state = ADDRESS_SPACE_STATE_ACTIVE;
         spaces[slot].flags = 0;
+        space_used[slot] = 0;
+        spin_unlock_irqrestore(&as_table_lock, table_flags);
 
         pmm_free_page(
             pml4_physical);
-
-        table_flags = spin_lock_irqsave(&as_table_lock);
-        space_used[slot] = 0;
-        spin_unlock_irqrestore(&as_table_lock, table_flags);
 
         serial_write_string(
             "AS: kernel low mapping FAILED\n");
