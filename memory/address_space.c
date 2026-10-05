@@ -1266,6 +1266,17 @@ int address_space_share_kernel_mapping(
     uint64_t virtual_address
 )
 {
+    /*
+     * Walk spaces[] / space_used[] under as_table_lock so create /
+     * destroy cannot claim, free, or republish a slot mid-share.
+     * Skip non-ACTIVE descriptors: destroy claims TEARDOWN under
+     * the same lock before reclaim/PML4 free, so ACTIVE slots still
+     * own a live pml4_physical for the duration of this critical
+     * section (lock order: as_table_lock -> vmm_lock).
+     */
+    uint64_t table_flags =
+        spin_lock_irqsave(&as_table_lock);
+
     for (uint64_t i = 0;
          i < ADDRESS_SPACE_MAX;
          i++)
@@ -1273,10 +1284,18 @@ int address_space_share_kernel_mapping(
         if (!space_used[i])
             continue;
 
+        if (spaces[i].state != ADDRESS_SPACE_STATE_ACTIVE)
+            continue;
+
+        if (spaces[i].pml4_physical == 0)
+            continue;
+
         if (vmm_share_kernel_mapping(
                 spaces[i].pml4_physical,
                 virtual_address) != 0)
         {
+            spin_unlock_irqrestore(&as_table_lock, table_flags);
+
             serial_write_string(
                 "AS: kernel mapping share FAILED\n"
             );
@@ -1285,6 +1304,7 @@ int address_space_share_kernel_mapping(
         }
     }
 
+    spin_unlock_irqrestore(&as_table_lock, table_flags);
     return 0;
 }
 
