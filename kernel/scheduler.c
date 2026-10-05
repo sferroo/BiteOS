@@ -1976,7 +1976,7 @@ void scheduler_reap_zombie(void)
                     }
                     else if (destroy_res == ADDRESS_SPACE_DESTROY_ERR_BUSY_CR3)
                     {
-                        serial_write_string("[REAPER] BLOCKED: target address space active on local CPU CR3\n");
+                        serial_write_string("[REAPER] BLOCKED: target address space current on an online CPU (BUSY_CR3)\n");
                     }
                     else
                     {

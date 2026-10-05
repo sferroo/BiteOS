@@ -34,6 +34,9 @@
  * permanent idle spaces + harness leftovers (BH verify-28f1759).
  */
 
+/* Private reclaim_user code: online CPU holds space in current_spaces[]. */
+#define ADDRESS_SPACE_RECLAIM_ERR_BUSY_CR3 (-3)
+
 /*
  * Minimal kernel low-half mapping.
  *
@@ -83,6 +86,33 @@ static address_space_t **current_space_slot(void)
     return &current_spaces[cpu->id];
 }
 
+/*
+ * True if any online CPU's current_spaces[] slot holds space.
+ * Caller must hold as_table_lock.
+ */
+static int as_space_busy_on_online_cpu(
+    address_space_t *space)
+{
+    uint64_t i;
+
+    for (i = 0; i < CPU_MAX; ++i)
+    {
+        cpu_t *cpu =
+            cpu_get(i);
+
+        if (cpu == 0)
+            continue;
+
+        if (!cpu->online)
+            continue;
+
+        if (current_spaces[cpu->id] == space)
+            return 1;
+    }
+
+    return 0;
+}
+
 static address_space_t spaces[
     ADDRESS_SPACE_MAX
 ];
@@ -99,10 +129,19 @@ static uint8_t space_used[
  * (address_space_destroy -> pmm_free) and share_kernel_mapping
  * racing process create (address_space_create).
  *
+ * Also serializes current_spaces[] publish (address_space_switch /
+ * address_space_set_current) against destroy busy-scan and the
+ * ACTIVE->TEARDOWN claim: a space may be published only while
+ * ACTIVE, and TEARDOWN is claimed only after a lock-held scan of
+ * online-CPU current_spaces[] finds no holder. Those two checks
+ * under this lock are authoritative for the busy/TEARDOWN race.
+ *
  * IRQ-safe. Held across slot claim/release, create copy+publish,
- * create late-fail unpublish, and the ACTIVE->TEARDOWN destroy
- * claim (after validate). Not held across the long reclaim walk
- * (that path uses as_validate_lock then PMM/VMM).
+ * create late-fail unpublish, destroy busy-scan (with fast
+ * CORRUPT/TEARDOWN/pml4 reject), switch/set_current publish, and
+ * the ACTIVE->TEARDOWN reclaim claim (after validate). Not held
+ * across the long reclaim walk (that path uses as_validate_lock
+ * then PMM/VMM).
  *
  * Ordering: heap_lock -> as_table_lock -> vmm_lock -> pmm_lock.
  * as_validate_lock is independent of as_table_lock; never acquire
@@ -826,6 +865,10 @@ int address_space_reclaim_user(
      * Phase 2: Atomically claim destructive teardown under as_table_lock.
      * Two CPUs can both pass validate; only one may set TEARDOWN.
      * The loser returns -1 with state left as the winner's TEARDOWN.
+     *
+     * Re-scan current_spaces[] under the same lock before claiming
+     * TEARDOWN: a remote CPU may have published this space via
+     * switch/set_current after destroy's earlier busy scan.
      */
     {
         uint64_t table_flags =
@@ -845,6 +888,14 @@ int address_space_reclaim_user(
             serial_write_string(
                 "AS: reclaim_user rejected (space already in TEARDOWN)\n");
             return -1;
+        }
+
+        if (as_space_busy_on_online_cpu(space))
+        {
+            spin_unlock_irqrestore(&as_table_lock, table_flags);
+            serial_write_string(
+                "AS: reclaim_user rejected (space current on an online CPU)\n");
+            return ADDRESS_SPACE_RECLAIM_ERR_BUSY_CR3;
         }
 
         space->state = ADDRESS_SPACE_STATE_TEARDOWN;
@@ -995,9 +1046,17 @@ int address_space_destroy(
         return ADDRESS_SPACE_DESTROY_ERR_INVALID;
 
     /*
-     * Fast reject under as_table_lock: already CORRUPT / TEARDOWN /
-     * freed descriptor. Does not claim yet — claim is after validate
-     * inside reclaim_user so pre-validation can still run on ACTIVE.
+     * Fast reject + online-CPU busy scan under as_table_lock.
+     * Already CORRUPT / TEARDOWN / freed descriptor rejected here.
+     * Does not claim yet — claim is after validate inside
+     * reclaim_user so pre-validation can still run on ACTIVE.
+     *
+     * Busy scan must run under the same lock that serializes
+     * switch/set_current publish into current_spaces[]; reclaim
+     * re-scans again before TEARDOWN (closes the validate window).
+     * Iterate like tlb_count_targets: cpu_get + online only.
+     * Remote hardware CR3 is not readable here; current_spaces[]
+     * is the software equivalent updated on every CR3 switch.
      */
     {
         uint64_t table_flags =
@@ -1023,41 +1082,15 @@ int address_space_destroy(
             return ADDRESS_SPACE_DESTROY_ERR_INVALID;
         }
 
-        spin_unlock_irqrestore(&as_table_lock, table_flags);
-    }
-
-    /*
-     * Reject destroy if ANY online CPU still has this space as
-     * current. After f658510 each CPU tracks its active space in
-     * current_spaces[]; checking only *current_space_slot() /
-     * local CR3 left a hole where a remote CPU could still be on
-     * this PML4 while reclaim frees its tables (BH SUSPECT S3).
-     *
-     * Iterate like tlb_count_targets: cpu_get + online only.
-     * Remote hardware CR3 is not readable here; current_spaces[]
-     * is the software equivalent updated on every CR3 switch.
-     */
-    {
-        uint64_t i;
-
-        for (i = 0; i < CPU_MAX; ++i)
+        if (as_space_busy_on_online_cpu(space))
         {
-            cpu_t *cpu =
-                cpu_get(i);
-
-            if (cpu == 0)
-                continue;
-
-            if (!cpu->online)
-                continue;
-
-            if (current_spaces[cpu->id] == space)
-            {
-                serial_write_string(
-                    "AS: destroy rejected (space current on an online CPU)\n");
-                return ADDRESS_SPACE_DESTROY_ERR_BUSY_CR3;
-            }
+            spin_unlock_irqrestore(&as_table_lock, table_flags);
+            serial_write_string(
+                "AS: destroy rejected (space current on an online CPU)\n");
+            return ADDRESS_SPACE_DESTROY_ERR_BUSY_CR3;
         }
+
+        spin_unlock_irqrestore(&as_table_lock, table_flags);
     }
 
     /*
@@ -1082,6 +1115,14 @@ int address_space_destroy(
         {
             serial_write_string("AS: lower-half reclaim FAILED - space marked CORRUPT\n");
             return ADDRESS_SPACE_DESTROY_ERR_CORRUPT;
+        }
+        else if (reclaim_res == ADDRESS_SPACE_RECLAIM_ERR_BUSY_CR3)
+        {
+            /*
+             * Reclaim Phase-2 re-scan found an online CPU holding
+             * this space; TEARDOWN was not claimed (state ACTIVE).
+             */
+            return ADDRESS_SPACE_DESTROY_ERR_BUSY_CR3;
         }
         else if (space->state == ADDRESS_SPACE_STATE_TEARDOWN)
         {
@@ -1166,38 +1207,48 @@ int address_space_switch(
     if (space->pml4_physical == 0)
         return -1;
 
-    if (space->state != ADDRESS_SPACE_STATE_ACTIVE)
-    {
-        serial_write_string(
-            "AS: switch rejected on non-ACTIVE space\n");
-        return -1;
-    }
-
-
     /*
-     * Avoid unnecessary CR3 writes.
+     * Publish under as_table_lock with ACTIVE check so destroy's
+     * busy scan / TEARDOWN claim cannot race a late switch onto
+     * a space about to be reclaimed.
      */
+    {
+        uint64_t table_flags =
+            spin_lock_irqsave(&as_table_lock);
 
-    if (space == *current_space_slot())
-        return 0;
+        if (space->state != ADDRESS_SPACE_STATE_ACTIVE)
+        {
+            spin_unlock_irqrestore(&as_table_lock, table_flags);
+            serial_write_string(
+                "AS: switch rejected on non-ACTIVE space\n");
+            return -1;
+        }
 
+        /*
+         * Avoid unnecessary CR3 writes.
+         */
+        if (space == *current_space_slot())
+        {
+            spin_unlock_irqrestore(&as_table_lock, table_flags);
+            return 0;
+        }
 
-    uint64_t cr3 =
-        space->pml4_physical &
-        ADDRESS_SPACE_PAGE_MASK;
+        uint64_t cr3 =
+            space->pml4_physical &
+            ADDRESS_SPACE_PAGE_MASK;
 
+        __asm__ __volatile__(
+            "mov %0, %%cr3"
+            :
+            : "r"(cr3)
+            : "memory"
+        );
 
-    __asm__ __volatile__(
-        "mov %0, %%cr3"
-        :
-        : "r"(cr3)
-        : "memory"
-    );
+        *current_space_slot() =
+            space;
 
-
-    *current_space_slot() =
-        space;
-
+        spin_unlock_irqrestore(&as_table_lock, table_flags);
+    }
 
     return 0;
 }
@@ -1228,7 +1279,20 @@ void address_space_set_current(address_space_t *space)
     if (space == 0)
         return;
 
-    *current_space_slot() = space;
+    /*
+     * Publish under as_table_lock only while ACTIVE. Refuse to
+     * update current_spaces[] for TEARDOWN/CORRUPT so destroy's
+     * lock-held busy scan remains authoritative.
+     */
+    {
+        uint64_t table_flags =
+            spin_lock_irqsave(&as_table_lock);
+
+        if (space->state == ADDRESS_SPACE_STATE_ACTIVE)
+            *current_space_slot() = space;
+
+        spin_unlock_irqrestore(&as_table_lock, table_flags);
+    }
 }
 
 
