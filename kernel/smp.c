@@ -9,6 +9,7 @@
 #include "idt.h"
 #include "tss.h"
 #include "timer.h"
+#include "tlbseed.h"
 
 
 /*
@@ -573,6 +574,12 @@ void ap_entry(void)
     serial_write_string(
         "[AP] STI returned\n"
     );
+
+    /*
+     * Cross-CPU TLB seed: CPU1 waits here for BSP stages.
+     * Must run after accepts_tlb_ipi is published.
+     */
+    tlbseed_ap_hook();
 
 
     /*

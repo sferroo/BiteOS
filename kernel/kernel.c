@@ -52,6 +52,7 @@
 
 #include "smp.h"
 #include "biteos_config.h"
+#include "tlbseed.h"
 
 #if !BITEOS_SELFTEST
 /* Optional suite call sites are compiled out; keep objects without unused-function noise. */
@@ -5241,6 +5242,13 @@ biteos_selftest_check(ipc_rendezvous_real_setup(), "[IPC-RENDEZVOUS] setup FAILE
 
 
 smp_scheduler_set_ready();
+/*
+ * Cross-CPU TLB shootdown regression seed (self-test).
+ * Requires CPU1 STI + accepts_tlb_ipi; runs after the gate opens.
+ */
+tlbseed_bsp_run();
+
+
 serial_write_string(
     "[SMP] scheduler ready -> CPU1 may start\n"
 );

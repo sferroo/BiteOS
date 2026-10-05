@@ -8,6 +8,8 @@
 #include "idt.h"
 #include "serial.h"
 #include "spinlock.h"
+#include "biteos_config.h"
+#include "tlbseed.h"
 
 
 /*
@@ -154,6 +156,16 @@ void tlb_shootdown_interrupt(
 )
 {
     (void)frame;
+
+#if BITEOS_SELFTEST
+    {
+        cpu_t *self = cpu_current();
+        if (self != 0 && self->id < 64ULL)
+        {
+            tlbseed_ipi_rx[self->id]++;
+        }
+    }
+#endif
 
     uint64_t virtual_address =
         tlb_shootdown_va;
