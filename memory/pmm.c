@@ -1,4 +1,10 @@
 #include "pmm.h"
+#include "biteos_config.h"
+
+#if !BITEOS_SELFTEST
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+
 #include "multiboot.h"
 #include "serial.h"
 #include "spinlock.h"
@@ -354,10 +360,12 @@ int pmm_init(uint64_t multiboot_magic, uint64_t multiboot_info)
         return -1;
 
     pmm_ready = 1;
+#if BITEOS_SELFTEST
     if (pmm_self_test() != 0) {
         pmm_ready = 0;
         return -1;
     }
+#endif
     return 0;
 }
 

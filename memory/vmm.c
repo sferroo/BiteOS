@@ -1,6 +1,12 @@
 #include <stdint.h>
 
 #include "vmm.h"
+#include "biteos_config.h"
+
+#if !BITEOS_SELFTEST
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+
 #include "pmm.h"
 #include "serial.h"
 #include "spinlock.h"
@@ -1973,6 +1979,7 @@ int vmm_init(void)
     );
 
 
+#if BITEOS_SELFTEST
     /*
      * ========================================================
      * Mapping self-test
@@ -1987,6 +1994,7 @@ int vmm_init(void)
 
         return -1;
     }
+#endif
 
 
     return 0;

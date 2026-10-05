@@ -1,4 +1,10 @@
 #include "address_space.h"
+#include "biteos_config.h"
+
+#if !BITEOS_SELFTEST
+#pragma GCC diagnostic ignored "-Wunused-function"
+#endif
+
 #include "vmm.h"
 #include "pmm.h"
 #include "serial.h"
@@ -2567,9 +2573,9 @@ int address_space_init(void)
     serial_write_string(
         "AS: kernel address space ready\n");
 
-
+#if BITEOS_SELFTEST
     /*
-     * Run isolation test.
+     * Optional boot self-test suite (see BITEOS_SELFTEST).
      */
 
     if (address_space_isolation_test() != 0)
@@ -2588,11 +2594,6 @@ int address_space_init(void)
         return -1;
     }
 
-
-    /*
-     * Run address-space teardown & PMM accounting self-test.
-     */
-
     if (address_space_teardown_self_test() != 0)
     {
         serial_write_string(
@@ -2603,11 +2604,6 @@ int address_space_init(void)
 
         return -1;
     }
-
-
-    /*
-     * Run failure atomicity self-test (negative & all-or-nothing test).
-     */
 
     if (address_space_failure_atomicity_self_test() != 0)
     {
@@ -2620,11 +2616,6 @@ int address_space_init(void)
         return -1;
     }
 
-
-    /*
-     * Run topology validation self-test (duplicate tables, cycles, aliasing).
-     */
-
     if (address_space_topology_validation_self_test() != 0)
     {
         serial_write_string(
@@ -2635,11 +2626,6 @@ int address_space_init(void)
 
         return -1;
     }
-
-
-    /*
-     * Run tracking buffer overflow self-test (capacity & overflow rejection).
-     */
 
     if (address_space_tracking_buffer_overflow_self_test() != 0)
     {
@@ -2652,11 +2638,6 @@ int address_space_init(void)
         return -1;
     }
 
-
-    /*
-     * Run destructive fault handling self-test.
-     */
-
     if (address_space_destructive_fault_self_test() != 0)
     {
         serial_write_string(
@@ -2668,11 +2649,6 @@ int address_space_init(void)
         return -1;
     }
 
-
-    /*
-     * Run reaper unrecoverable fault self-test.
-     */
-
     if (address_space_reaper_fault_self_test() != 0)
     {
         serial_write_string(
@@ -2683,7 +2659,7 @@ int address_space_init(void)
 
         return -1;
     }
-
+#endif /* BITEOS_SELFTEST */
 
     return 0;
 }

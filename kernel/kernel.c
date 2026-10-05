@@ -51,6 +51,14 @@
 #include "apic.h"
 
 #include "smp.h"
+#include "biteos_config.h"
+
+#if !BITEOS_SELFTEST
+/* Optional suite call sites are compiled out; keep objects without unused-function noise. */
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#endif
+
 
 #include "user_space.h"
 #include "ipc.h"
@@ -206,6 +214,7 @@ serial_write_string(
 
 }
 
+#if BITEOS_SELFTEST
 static void test_log_ok(
 
 const char *test
@@ -233,6 +242,8 @@ serial_write_string(
 );
 
 }
+#endif /* BITEOS_SELFTEST */
+
 
 uint64_t scheduler_cpu_load_percent(void);
 
@@ -2319,6 +2330,28 @@ for (;;)
 
 }
 
+
+/*
+ * Optional boot self-test gate (Makefile BITEOS_SELFTEST).
+ * The tested expression is evaluated ONLY when the suite is enabled,
+ * so production boots do not run or halt on the optional suite.
+ */
+#if BITEOS_SELFTEST
+#define biteos_selftest_check(call, fail_msg) \
+    do { \
+        if ((call) != 0) { \
+            serial_write_string(fail_msg); \
+            kernel_halt(); \
+        } \
+    } while (0)
+#else
+#define biteos_selftest_check(call, fail_msg) \
+    do { /* suite compiled out — call not evaluated */ } while (0)
+#endif
+
+
+
+
 /*
 
  * ============================================================
@@ -3851,6 +3884,21 @@ serial_write_string(
 
 );
 
+#if BITEOS_SELFTEST
+serial_write_string(
+
+    "[BITEOS] self-test suite ENABLED (BITEOS_SELFTEST=1)\n"
+
+);
+#else
+serial_write_string(
+
+    "[BITEOS] self-test suite DISABLED (production init)\n"
+
+);
+#endif
+
+
 /*
 
  * ========================================================
@@ -3899,25 +3947,17 @@ boot_log_ok(
 
  */
 
-if (atomic_self_test() != 0)
+biteos_selftest_check(atomic_self_test(), "ATOMIC: SELF-TEST FAILED\n");
 
-{
-
-serial_write_string(
-
-        "ATOMIC: SELF-TEST FAILED\n"
-
-    );
-
-kernel_halt();
-
-}
-
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "Atomic self-test"
 
 );
+#endif
+
+
 
 /*
 
@@ -3935,25 +3975,17 @@ test_log_ok(
 
  */
 
-if (spinlock_self_test() != 0)
+biteos_selftest_check(spinlock_self_test(), "SPINLOCK: SELF-TEST FAILED\n");
 
-{
-
-serial_write_string(
-
-        "SPINLOCK: SELF-TEST FAILED\n"
-
-    );
-
-kernel_halt();
-
-}
-
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "Spinlock self-test"
 
 );
+#endif
+
+
 
 /*
 
@@ -3989,25 +4021,17 @@ kernel_halt();
 
 }
 
-if (cpuid_self_test() != 0)
+biteos_selftest_check(cpuid_self_test(), "CPU: CPUID SELF-TEST FAILED\n");
 
-{
-
-serial_write_string(
-
-        "CPU: CPUID SELF-TEST FAILED\n"
-
-    );
-
-kernel_halt();
-
-}
-
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "CPUID topology self-test"
 
 );
+#endif
+
+
 
 /*
 
@@ -4051,25 +4075,17 @@ kernel_halt();
 
 }
 
-if (acpi_self_test() != 0)
+biteos_selftest_check(acpi_self_test(), "ACPI: self-test FAILED\n");
 
-{
-
-serial_write_string(
-
-        "ACPI: self-test FAILED\n"
-
-    );
-
-kernel_halt();
-
-}
-
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "ACPI / MADT CPU discovery"
 
 );
+#endif
+
+
 
 /*
 
@@ -4115,25 +4131,17 @@ kernel_halt();
 
 }
 
-if (apic_self_test() != 0)
+biteos_selftest_check(apic_self_test(), "[APIC] self-test FAILED\n");
 
-{
-
-serial_write_string(
-
-        "[APIC] self-test FAILED\n"
-
-    );
-
-kernel_halt();
-
-}
-
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "Local APIC"
 
 );
+#endif
+
+
 
 /*
 
@@ -4237,11 +4245,14 @@ boot_log_ok(
 
 );
 
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "PMM self-test"
 
 );
+#endif
+
 
 pmm_dump_stats();
 
@@ -4281,11 +4292,14 @@ boot_log_ok(
 
 );
 
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "VMM self-test"
 
 );
+#endif
+
 
 /*
 
@@ -4321,25 +4335,17 @@ kernel_halt();
 
 }
 
-if (apic_mmio_self_test() != 0)
+biteos_selftest_check(apic_mmio_self_test(), "[APIC] MMIO self-test FAILED\n");
 
-{
-
-serial_write_string(
-
-        "[APIC] MMIO self-test FAILED\n"
-
-    );
-
-kernel_halt();
-
-}
-
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "Local APIC MMIO"
 
 );
+#endif
+
+
 
 /*
 
@@ -4385,25 +4391,17 @@ boot_log_ok(
 
 );
 
-if (cpu_self_test() != 0)
+biteos_selftest_check(cpu_self_test(), "CPU: SELF-TEST FAILED\n");
 
-{
-
-serial_write_string(
-
-        "CPU: SELF-TEST FAILED\n"
-
-    );
-
-kernel_halt();
-
-}
-
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "CPU self-test"
 
 );
+#endif
+
+
 
 /*
 
@@ -4429,25 +4427,17 @@ test_log_ok(
 
  */
 
-if (apic_timer_self_test() != 0)
+biteos_selftest_check(apic_timer_self_test(), "[LAPIC-TIMER] self-test FAILED\n");
 
-{
-
-serial_write_string(
-
-        "[LAPIC-TIMER] self-test FAILED\n"
-
-    );
-
-kernel_halt();
-
-}
-
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "LAPIC Timer"
 
 );
+#endif
+
+
 
 /*
 
@@ -4485,35 +4475,50 @@ boot_log_ok(
 
 );
 
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "Address-space isolation"
 
 );
+#endif
 
+
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "Address-space teardown"
 
 );
+#endif
 
+
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "Address-space atomicity"
 
 );
+#endif
 
+
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "Address-space topology"
 
 );
+#endif
 
+
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "Address-space fault handling"
 
 );
+#endif
+
 
 /*
 
@@ -4551,11 +4556,14 @@ boot_log_ok(
 
 );
 
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "Heap self-test"
 
 );
+#endif
+
 
 /*
 
@@ -4567,15 +4575,12 @@ test_log_ok(
 
  */
 
-if (kstack_init() != 0 ||
-
-kstack_self_test() != 0)
-
+if (kstack_init() != 0)
 {
 
 serial_write_string(
 
-        "KSTACK: SELF-TEST FAILED\n"
+        "KSTACK: initialization FAILED\n"
 
     );
 
@@ -4589,11 +4594,16 @@ boot_log_ok(
 
 );
 
+biteos_selftest_check(kstack_self_test(), "KSTACK: SELF-TEST FAILED\n");
+
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "Kernel-stack self-test"
 
 );
+#endif
+
 
 /*
 
@@ -4613,25 +4623,17 @@ boot_log_ok(
 
 );
 
-if (process_self_test() != 0)
+biteos_selftest_check(process_self_test(), "PROCESS: SELF-TEST FAILED\n");
 
-{
-
-serial_write_string(
-
-        "PROCESS: SELF-TEST FAILED\n"
-
-    );
-
-kernel_halt();
-
-}
-
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "Process self-test"
 
 );
+#endif
+
+
 
 /*
 
@@ -4651,25 +4653,17 @@ boot_log_ok(
 
 );
 
-if (thread_self_test() != 0)
+biteos_selftest_check(thread_self_test(), "THREAD: SELF-TEST FAILED\n");
 
-{
-
-serial_write_string(
-
-        "THREAD: SELF-TEST FAILED\n"
-
-    );
-
-kernel_halt();
-
-}
-
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "Thread self-test"
 
 );
+#endif
+
+
 
 /*
 
@@ -4795,19 +4789,7 @@ boot_log_ok(
 
  */
 
-if (context_self_test() != 0)
-
-{
-
-serial_write_string(
-
-        "CONTEXT: SELF-TEST FAILED\n"
-
-    );
-
-kernel_halt();
-
-}
+biteos_selftest_check(context_self_test(), "CONTEXT: SELF-TEST FAILED\n");
 
 boot_log_ok(
 
@@ -4815,11 +4797,16 @@ boot_log_ok(
 
 );
 
+
+#if BITEOS_SELFTEST
 test_log_ok(
 
     "Context self-test"
 
 );
+#endif
+
+
 
 /*
  * ========================================================
@@ -4827,27 +4814,20 @@ test_log_ok(
  * ========================================================
  */
 
-if (user_space_self_test() != 0)
-{
-    serial_write_string(
-        "USER_SPACE: SELF-TEST FAILED\n"
-    );
+biteos_selftest_check(user_space_self_test(), "USER_SPACE: SELF-TEST FAILED\n");
 
-    kernel_halt();
-}
-
+#if BITEOS_SELFTEST
 test_log_ok(
+
     "User space self-test"
+
 );
+#endif
 
-if (userspace_boot_test() != 0)
-{
-    serial_write_string(
-        "USER_SPACE: BOOT TEST FAILED\n"
-    );
 
-    kernel_halt();
-}
+
+biteos_selftest_check(userspace_boot_test(), "USER_SPACE: BOOT TEST FAILED\n");
+
 
 /*
  * ========================================================
@@ -4857,18 +4837,17 @@ if (userspace_boot_test() != 0)
 
 ipc_init();
 
-if (ipc_self_test() != 0)
-{
-    serial_write_string(
-        "IPC: SELF-TEST FAILED\n"
-    );
+biteos_selftest_check(ipc_self_test(), "IPC: SELF-TEST FAILED\n");
 
-    kernel_halt();
-}
-
+#if BITEOS_SELFTEST
 test_log_ok(
+
     "IPC self-test"
+
 );
+#endif
+
+
 
 
 /*
@@ -4889,18 +4868,17 @@ scheduler_init();
  * ========================================================
  */
 
-if (scheduler_affinity_self_test() != 0)
-{
-    serial_write_string(
-        "SCHED-AFFINITY: self-test FAILED\n"
-    );
+biteos_selftest_check(scheduler_affinity_self_test(), "SCHED-AFFINITY: self-test FAILED\n");
 
-    kernel_halt();
-}
-
+#if BITEOS_SELFTEST
 test_log_ok(
+
     "Scheduler CPU affinity"
+
 );
+#endif
+
+
 
 /*
  * ========================================================
@@ -4908,18 +4886,17 @@ test_log_ok(
  * ========================================================
  */
 
-if (scheduler_migration_self_test() != 0)
-{
-    serial_write_string(
-        "SCHED-MIGRATION: self-test FAILED\n"
-    );
+biteos_selftest_check(scheduler_migration_self_test(), "SCHED-MIGRATION: self-test FAILED\n");
 
-    kernel_halt();
-}
-
+#if BITEOS_SELFTEST
 test_log_ok(
+
     "Scheduler thread migration"
+
 );
+#endif
+
+
 
 /*
  * ========================================================
@@ -4927,18 +4904,17 @@ test_log_ok(
  * ========================================================
  */
 
-if (scheduler_migration_stress_self_test() != 0)
-{
-    serial_write_string(
-        "SCHED-MIGRATION-STRESS: self-test FAILED\n"
-    );
+biteos_selftest_check(scheduler_migration_stress_self_test(), "SCHED-MIGRATION-STRESS: self-test FAILED\n");
 
-    kernel_halt();
-}
-
+#if BITEOS_SELFTEST
 test_log_ok(
+
     "Scheduler migration stress"
+
 );
+#endif
+
+
 
 /*
  * ========================================================
@@ -4949,19 +4925,8 @@ test_log_ok(
 
  */
 
-if (scheduler_self_test_setup() != 0)
+biteos_selftest_check(scheduler_self_test_setup(), "SCHED: setup FAILED\n");
 
-{
-
-serial_write_string(
-
-        "SCHED: setup FAILED\n"
-
-    );
-
-kernel_halt();
-
-}
 
 boot_log_ok(
 
@@ -4979,6 +4944,7 @@ boot_log_ok(
 
  */
 
+#if BITEOS_SELFTEST
 serial_write_string(
 
     "\n"
@@ -4991,19 +4957,8 @@ serial_write_string(
 
 );
 
-if (scheduler_benchmark_run() != 0)
+biteos_selftest_check(scheduler_benchmark_run(), "[BENCH] Scheduler benchmark FAILED\n");
 
-{
-
-serial_write_string(
-
-        "[BENCH] Scheduler benchmark FAILED\n"
-
-    );
-
-kernel_halt();
-
-}
 
 serial_write_string(
 
@@ -5012,6 +4967,8 @@ serial_write_string(
     "[BENCH] Scheduler benchmark COMPLETE\n"
 
 );
+#endif
+
 
 /*
 
@@ -5141,6 +5098,7 @@ __asm__ __volatile__(
 
 );
 
+#if BITEOS_SELFTEST
 /*
 
  * ========================================================
@@ -5242,6 +5200,8 @@ test_log_ok(
  */
 
 apic_timer_stop();
+#endif /* BITEOS_SELFTEST */
+
 
 /*
 
@@ -5275,13 +5235,8 @@ apic_timer_start(
  * Real Ring 3 IPC Rendezvous Test Setup
  * ========================================================
  */
-if (ipc_rendezvous_real_setup() != 0)
-{
-    serial_write_string(
-        "[IPC-RENDEZVOUS] setup FAILED\n"
-    );
-    kernel_halt();
-}
+biteos_selftest_check(ipc_rendezvous_real_setup(), "[IPC-RENDEZVOUS] setup FAILED\n");
+
 
 smp_scheduler_set_ready();
 serial_write_string(
