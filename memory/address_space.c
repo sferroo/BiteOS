@@ -91,9 +91,9 @@ static uint8_t space_used[
  * SMP reaper (address_space_destroy -> pmm_free) racing process
  * create (address_space_create).
  *
- * IRQ-safe. Held only across slot claim/release — not across the
- * long reclaim/walk (that path already uses as_validate_lock and
- * then PMM/VMM locks).
+ * IRQ-safe. Held across slot claim/release and the ACTIVE->TEARDOWN
+ * destroy claim (after validate). Not held across the long
+ * reclaim walk (that path uses as_validate_lock then PMM/VMM).
  *
  * Ordering: heap_lock -> as_table_lock -> vmm_lock -> pmm_lock.
  * as_validate_lock is independent of as_table_lock; never acquire
@@ -789,10 +789,38 @@ int address_space_reclaim_user(
     }
 
     /*
-     * Phase 2: Destructive bottom-up deallocation.
-     * Mark space as undergoing destructive teardown.
+     * Phase 2: Atomically claim destructive teardown under as_table_lock.
+     * Two CPUs can both pass validate; only one may set TEARDOWN.
+     * The loser returns -1 with state left as the winner's TEARDOWN.
      */
-    space->state = ADDRESS_SPACE_STATE_TEARDOWN;
+    {
+        uint64_t table_flags =
+            spin_lock_irqsave(&as_table_lock);
+
+        if (space->state == ADDRESS_SPACE_STATE_CORRUPT)
+        {
+            spin_unlock_irqrestore(&as_table_lock, table_flags);
+            serial_write_string(
+                "AS: reclaim_user rejected (space marked CORRUPT)\n");
+            return -2;
+        }
+
+        if (space->state != ADDRESS_SPACE_STATE_ACTIVE)
+        {
+            spin_unlock_irqrestore(&as_table_lock, table_flags);
+            serial_write_string(
+                "AS: reclaim_user rejected (space already in TEARDOWN)\n");
+            return -1;
+        }
+
+        space->state = ADDRESS_SPACE_STATE_TEARDOWN;
+
+        spin_unlock_irqrestore(&as_table_lock, table_flags);
+    }
+
+    /*
+     * Phase 3: Destructive bottom-up deallocation (exclusive owner).
+     */
 
     uint64_t *root_pml4 = table_from_physical(space->pml4_physical);
     if (root_pml4 == 0)
@@ -911,23 +939,43 @@ int address_space_reclaim_user(
 int address_space_destroy(
     address_space_t *space)
 {
-    if (space == 0 || space == &kernel_space || space->pml4_physical == 0)
+    if (space == 0 || space == &kernel_space)
         return ADDRESS_SPACE_DESTROY_ERR_INVALID;
+
+    /*
+     * Fast reject under as_table_lock: already CORRUPT / TEARDOWN /
+     * freed descriptor. Does not claim yet — claim is after validate
+     * inside reclaim_user so pre-validation can still run on ACTIVE.
+     */
+    {
+        uint64_t table_flags =
+            spin_lock_irqsave(&as_table_lock);
+
+        if (space->pml4_physical == 0)
+        {
+            spin_unlock_irqrestore(&as_table_lock, table_flags);
+            return ADDRESS_SPACE_DESTROY_ERR_INVALID;
+        }
+
+        if (space->state == ADDRESS_SPACE_STATE_CORRUPT)
+        {
+            spin_unlock_irqrestore(&as_table_lock, table_flags);
+            serial_write_string("AS: destroy rejected (space marked CORRUPT)\n");
+            return ADDRESS_SPACE_DESTROY_ERR_CORRUPT;
+        }
+
+        if (space->state == ADDRESS_SPACE_STATE_TEARDOWN)
+        {
+            spin_unlock_irqrestore(&as_table_lock, table_flags);
+            serial_write_string("AS: destroy rejected (space already in TEARDOWN)\n");
+            return ADDRESS_SPACE_DESTROY_ERR_INVALID;
+        }
+
+        spin_unlock_irqrestore(&as_table_lock, table_flags);
+    }
 
     if (space == *current_space_slot())
         return ADDRESS_SPACE_DESTROY_ERR_BUSY_CR3;
-
-    if (space->state == ADDRESS_SPACE_STATE_CORRUPT)
-    {
-        serial_write_string("AS: destroy rejected (space marked CORRUPT)\n");
-        return ADDRESS_SPACE_DESTROY_ERR_CORRUPT;
-    }
-
-    if (space->state == ADDRESS_SPACE_STATE_TEARDOWN)
-    {
-        serial_write_string("AS: destroy rejected (space already in TEARDOWN)\n");
-        return ADDRESS_SPACE_DESTROY_ERR_INVALID;
-    }
 
     /*
      * Safety check: reject destruction if active on local CR3.
@@ -941,6 +989,7 @@ int address_space_destroy(
 
     /*
      * 1. Reclaim all private lower-half resources (user pages, intermediate tables, VGA PTE).
+     *    reclaim_user atomically claims TEARDOWN after validate.
      */
     int reclaim_res = address_space_reclaim_user(space);
     if (reclaim_res != 0)
@@ -949,6 +998,15 @@ int address_space_destroy(
         {
             serial_write_string("AS: lower-half reclaim FAILED - space marked CORRUPT\n");
             return ADDRESS_SPACE_DESTROY_ERR_CORRUPT;
+        }
+        else if (space->state == ADDRESS_SPACE_STATE_TEARDOWN)
+        {
+            /*
+             * Lost the TEARDOWN claim to a concurrent destroy, or
+             * reclaim rejected an in-progress teardown.
+             */
+            serial_write_string("AS: destroy rejected (space already in TEARDOWN)\n");
+            return ADDRESS_SPACE_DESTROY_ERR_INVALID;
         }
         else
         {
