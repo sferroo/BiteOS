@@ -231,20 +231,25 @@ int ipc_endpoint_destroy(uint64_t endpoint_id)
         ep->waiting_action = IPC_WAIT_NONE;
         ep->waiting_pml4 = 0;
         ep->waiting_user_buf = 0;
-
-        spin_unlock_irqrestore(&ep->lock, ep_flags);
-        scheduler_wake_thread_cpu(waiter, waiter_cpu);
-        return 0;
     }
 
+    /*
+     * Always return the descriptor to FREE — including the
+     * destroy-with-waiter path (previously leaked ACTIVE).
+     */
     ep->state = IPC_EP_FREE;
     ep->waiting_thread = 0;
     ep->waiting_cpu = 0;
     ep->waiting_action = IPC_WAIT_NONE;
     ep->waiting_pml4 = 0;
     ep->waiting_user_buf = 0;
+    ep->message = (ipc_message_t){0};
 
     spin_unlock_irqrestore(&ep->lock, ep_flags);
+
+    if (waiter != 0)
+        scheduler_wake_thread_cpu(waiter, waiter_cpu);
+
     return 0;
 }
 

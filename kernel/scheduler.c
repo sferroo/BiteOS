@@ -1986,4 +1986,11 @@ void scheduler_reap_zombie(void)
             }
         }
     }
+
+    /*
+     * 7. Return the thread descriptor to the free pool so
+     *    THREAD_MAX slots (and future kstack reuse) are not leaked.
+     */
+    thread_reaper_release(zombie);
+    serial_write_string("[REAPER] thread slot released (THREAD_UNUSED)\n");
 }

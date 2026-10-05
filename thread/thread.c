@@ -594,6 +594,53 @@ int thread_destroy(
 
 
 
+void thread_reaper_release(
+    thread_t *thread
+)
+{
+    if (thread == 0)
+        return;
+
+    uint64_t table_flags =
+        spin_lock_irqsave(&thread_table_lock);
+
+    if (thread->state == THREAD_UNUSED)
+    {
+        spin_unlock_irqrestore(&thread_table_lock, table_flags);
+        return;
+    }
+
+    /*
+     * Only the reaper should call this on THREAD_ZOMBIE after
+     * kstack reclaim. Refuse to free a still-linked thread.
+     */
+    if (thread->runqueue_linked != 0)
+    {
+        spin_unlock_irqrestore(&thread_table_lock, table_flags);
+        serial_write_string(
+            "THREAD: reaper_release refused (still queued)\n"
+        );
+        return;
+    }
+
+    thread->tid = 0;
+    thread->state = THREAD_UNUSED;
+    thread->process = 0;
+    thread->exit_code = 0;
+    thread->context = 0;
+    thread->entry = 0;
+    thread->priority = 0;
+    thread->runqueue_next = 0;
+    thread->runqueue_prev = 0;
+    thread->runqueue_linked = 0;
+    thread->affinity_mask = 0;
+    thread->is_idle = 0;
+    /* kernel_stack.active must already be 0 (kstack_destroy). */
+
+    spin_unlock_irqrestore(&thread_table_lock, table_flags);
+}
+
+
 /*
  * ============================================================
  * thread_get

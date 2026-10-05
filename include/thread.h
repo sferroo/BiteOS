@@ -172,6 +172,15 @@ int thread_destroy(
     thread_t *thread
 );
 
+/*
+ * Reaper finish: mark a THREAD_ZOMBIE slot THREAD_UNUSED after
+ * kstack reclaim and process accounting. Does not touch
+ * thread_count (caller already used process_note_thread_gone).
+ */
+void thread_reaper_release(
+    thread_t *thread
+);
+
 
 thread_t *thread_get(
     uint64_t tid
