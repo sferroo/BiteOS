@@ -1,6 +1,6 @@
 bits 16
 
-%define AP_STACK_COUNT 8
+%define AP_STACK_COUNT 64
 %define AP_STACK_SIZE  16384
 
 section .ap_trampoline
@@ -172,8 +172,11 @@ ap_long_mode:
     lock xadd [ap_stack_index], eax
 
     ; eax = this AP's unique slot index (0-based).
-    ; Guard against more APs starting than slots available.
-    and eax, (AP_STACK_COUNT - 1)
+    ; Must match include/cpu.h CPU_MAX (64). Never wrap: wrapping
+    ; would alias stacks (AP 8 shares AP 0's stack) and corrupt
+    ; concurrent APs under -smp > AP_STACK_COUNT.
+    cmp eax, AP_STACK_COUNT
+    jae ap_stack_exhausted
 
     mov edx, AP_STACK_SIZE
     mul edx                      ; eax = index * AP_STACK_SIZE
@@ -273,6 +276,14 @@ ap_gdt_pointer:
 ap_gdt_end:
 
 
+; No private trampoline stack left (AP index >= AP_STACK_COUNT).
+; Halt rather than wrap onto another AP's stack.
+ap_stack_exhausted:
+    cli
+.ap_stack_hang:
+    hlt
+    jmp .ap_stack_hang
+
 ap_trampoline_end:
 
 
@@ -285,9 +296,9 @@ ap_trampoline_end:
 ; bloat whatever fixed-size copy places the trampoline blob into
 ; low memory.
 ;
-; AP_STACK_COUNT must remain a power of two (used with AND for
-; wraparound safety). 16 KiB per AP mirrors the TSS emergency
-; stack size already used elsewhere in the project.
+; AP_STACK_COUNT must equal include/cpu.h CPU_MAX (currently 64).
+; Overflow hangs in ap_stack_exhausted (no wrap/alias). 16 KiB
+; per AP mirrors the TSS emergency stack size used elsewhere.
 ; =================================================================
 
 section .bss
