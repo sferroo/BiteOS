@@ -111,6 +111,14 @@ int address_space_switch(
 
 address_space_t *address_space_current(void);
 
+/*
+ * Record the address space now active on this CPU after a CR3
+ * switch performed outside address_space_switch() (scheduler).
+ */
+void address_space_set_current(
+    address_space_t *space
+);
+
 
 /*
  * ============================================================

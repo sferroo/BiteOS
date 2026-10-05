@@ -1342,6 +1342,12 @@ scheduler_switch_t scheduler_tick(
     cpu->current->state =
         THREAD_RUNNING;
 
+    /*
+     * CR3 is loaded by context_switch.asm; keep this CPU's
+     * address_space_current() coherent with the hardware.
+     */
+    address_space_set_current(next_space);
+
     /**
      * ========================================================
      * Context-switch telemetry
@@ -1643,6 +1649,8 @@ scheduler_switch_t scheduler_schedule_next(void)
 
     cpu->current->state =
         THREAD_RUNNING;
+
+    address_space_set_current(next_space);
 
     cpu->context_switches++;
 

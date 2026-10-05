@@ -56,7 +56,25 @@
 
 static address_space_t kernel_space;
 
-static address_space_t *current_space;
+/*
+ * Per-CPU current address space.
+ *
+ * A single global current_space is wrong on SMP: the scheduler
+ * loads CR3 in context_switch.asm without going through
+ * address_space_switch(), so each CPU must track its own active
+ * space. Indexed by cpu_current()->id (CPU_MAX entries).
+ */
+static address_space_t *current_spaces[CPU_MAX];
+
+static address_space_t **current_space_slot(void)
+{
+    cpu_t *cpu = cpu_current();
+
+    if (cpu == 0 || cpu->id >= CPU_MAX)
+        return &current_spaces[0];
+
+    return &current_spaces[cpu->id];
+}
 
 static address_space_t spaces[
     ADDRESS_SPACE_MAX
@@ -917,7 +935,7 @@ int address_space_destroy(
     if (space == 0 || space == &kernel_space || space->pml4_physical == 0)
         return ADDRESS_SPACE_DESTROY_ERR_INVALID;
 
-    if (space == current_space)
+    if (space == *current_space_slot())
         return ADDRESS_SPACE_DESTROY_ERR_BUSY_CR3;
 
     if (space->state == ADDRESS_SPACE_STATE_CORRUPT)
@@ -1039,7 +1057,7 @@ int address_space_switch(
      * Avoid unnecessary CR3 writes.
      */
 
-    if (space == current_space)
+    if (space == *current_space_slot())
         return 0;
 
 
@@ -1056,7 +1074,7 @@ int address_space_switch(
     );
 
 
-    current_space =
+    *current_space_slot() =
         space;
 
 
@@ -1073,8 +1091,25 @@ int address_space_switch(
 address_space_t *
 address_space_current(void)
 {
-    return current_space;
+    return *current_space_slot();
 }
+
+/*
+ * ============================================================
+ * Set current (this CPU)
+ * ============================================================
+ *
+ * Called when CR3 is switched outside address_space_switch()
+ * (scheduler context-switch path).
+ */
+void address_space_set_current(address_space_t *space)
+{
+    if (space == 0)
+        return;
+
+    *current_space_slot() = space;
+}
+
 
 
 /*
@@ -2566,8 +2601,13 @@ int address_space_init(void)
         0;
 
 
-    current_space =
-        &kernel_space;
+    /*
+     * Every logical CPU starts on the kernel address space until
+     * its first schedule/switch. Keep slots coherent for APs that
+     * come online after this init.
+     */
+    for (uint64_t i = 0; i < CPU_MAX; i++)
+        current_spaces[i] = &kernel_space;
 
 
     serial_write_string(
@@ -2588,7 +2628,7 @@ int address_space_init(void)
          * so the kernel address space is still active.
          */
 
-        current_space =
+        *current_space_slot() =
             &kernel_space;
 
         return -1;
@@ -2599,7 +2639,7 @@ int address_space_init(void)
         serial_write_string(
             "AS: teardown self-test FAILED\n");
 
-        current_space =
+        *current_space_slot() =
             &kernel_space;
 
         return -1;
@@ -2610,7 +2650,7 @@ int address_space_init(void)
         serial_write_string(
             "AS: failure atomicity self-test FAILED\n");
 
-        current_space =
+        *current_space_slot() =
             &kernel_space;
 
         return -1;
@@ -2621,7 +2661,7 @@ int address_space_init(void)
         serial_write_string(
             "AS: topology validation self-test FAILED\n");
 
-        current_space =
+        *current_space_slot() =
             &kernel_space;
 
         return -1;
@@ -2632,7 +2672,7 @@ int address_space_init(void)
         serial_write_string(
             "AS: tracking buffer overflow self-test FAILED\n");
 
-        current_space =
+        *current_space_slot() =
             &kernel_space;
 
         return -1;
@@ -2643,7 +2683,7 @@ int address_space_init(void)
         serial_write_string(
             "AS: destructive fault self-test FAILED\n");
 
-        current_space =
+        *current_space_slot() =
             &kernel_space;
 
         return -1;
@@ -2654,7 +2694,7 @@ int address_space_init(void)
         serial_write_string(
             "AS: reaper fault self-test FAILED\n");
 
-        current_space =
+        *current_space_slot() =
             &kernel_space;
 
         return -1;
