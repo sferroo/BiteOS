@@ -1266,6 +1266,20 @@ scheduler_switch_t scheduler_tick(
         );
     }
 
+    /*
+     * N6 — refuse scheduling onto a non-ACTIVE (TEARDOWN/CORRUPT)
+     * space. context_switch.asm loads CR3 unconditionally, while
+     * address_space_set_current() only publishes ACTIVE spaces;
+     * without this gate the hardware CR3 load could outrun the
+     * set_current publish gate.
+     */
+    if (next_space->state != ADDRESS_SPACE_STATE_ACTIVE)
+    {
+        scheduler_panic(
+            "Target address space not ACTIVE"
+        );
+    }
+
     /**
      * ========================================================
      * Logical process selection
@@ -1619,6 +1633,20 @@ scheduler_switch_t scheduler_schedule_next(void)
     {
         scheduler_panic(
             "Target address space has invalid PML4"
+        );
+    }
+
+    /*
+     * N6 — refuse scheduling onto a non-ACTIVE (TEARDOWN/CORRUPT)
+     * space. context_switch.asm loads CR3 unconditionally, while
+     * address_space_set_current() only publishes ACTIVE spaces;
+     * without this gate the hardware CR3 load could outrun the
+     * set_current publish gate.
+     */
+    if (next_space->state != ADDRESS_SPACE_STATE_ACTIVE)
+    {
+        scheduler_panic(
+            "Target address space not ACTIVE"
         );
     }
 
