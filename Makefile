@@ -80,10 +80,20 @@ MicroKernel.iso: kernel.bin boot/grub.cfg
 	grub-mkrescue -o $@ iso
 
 
+# Default SMP width for QEMU boots.
+# BiteOS scheduler self-tests currently require:
+#   affinity        >= 2 online CPUs (CPU0/CPU1)
+#   migration       >= 3 online CPUs (CPU0..CPU2)
+#   migration-stress / integrated >= 4 online CPUs (CPU0..CPU3)
+# Prefer 4 so `make run` matches what the kernel tests gate on.
+# Override with: make run SMP=2
+SMP ?= 4
+
 run: MicroKernel.iso
 	qemu-system-x86_64 \
 		-cdrom MicroKernel.iso \
 		-boot d \
+		-smp $(SMP) \
 		-serial file:serial.log
 
 
@@ -91,6 +101,7 @@ debug: MicroKernel.iso
 	qemu-system-x86_64 \
 		-cdrom MicroKernel.iso \
 		-boot d \
+		-smp $(SMP) \
 		-serial stdio \
 		-s \
 		-S

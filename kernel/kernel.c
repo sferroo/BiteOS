@@ -1063,6 +1063,27 @@ static int scheduler_rr_activate(void)
 
 }
 
+/*
+ * Require logical CPUs [0 .. needed-1] to be present and online.
+ *
+ * Used by scheduler self-tests that exercise multi-CPU affinity /
+ * migration. Returning non-zero means the test must be skipped (not
+ * treated as a hard failure): single-CPU or narrow -smp boots must
+ * not kernel_halt() solely for lacking topology.
+ */
+static int scheduler_require_online_cpus(uint64_t needed)
+{
+    for (uint64_t i = 0; i < needed; ++i)
+    {
+        cpu_t *cpu = cpu_get(i);
+
+        if (cpu == 0 || !cpu->online)
+            return -1;
+    }
+
+    return 0;
+}
+
 static int scheduler_affinity_self_test(void)
 {
 
@@ -1082,16 +1103,17 @@ static int scheduler_affinity_self_test(void)
      * this test does not leave runnable test state behind.
      */
 
-    if (cpu_get(0) == 0 ||
-        cpu_get(1) == 0 ||
-        !cpu_get(0)->online ||
-        !cpu_get(1)->online)
+    /*
+     * Affinity enforcement is only meaningful with at least two
+     * online CPUs. Skip cleanly on narrow boots instead of halt.
+     */
+    if (scheduler_require_online_cpus(2) != 0)
     {
         serial_write_string(
-            "[SCHED-AFFINITY] CPU0/CPU1 not online\n"
+            "[SCHED-AFFINITY] SKIPPED: need >=2 online CPUs\n"
         );
 
-        return -1;
+        return 0;
     }
 
     process_t *process =
@@ -1253,20 +1275,17 @@ static int scheduler_migration_stress_self_test(void)
      * two-queue locking protocol.
      */
 
-    if (cpu_get(0) == 0 ||
-        cpu_get(1) == 0 ||
-        cpu_get(2) == 0 ||
-        cpu_get(3) == 0 ||
-        !cpu_get(0)->online ||
-        !cpu_get(1)->online ||
-        !cpu_get(2)->online ||
-        !cpu_get(3)->online)
+    /*
+     * Stress walks CPU0..CPU3. Skip when the online topology is
+     * narrower than four CPUs; do not hard-halt the boot.
+     */
+    if (scheduler_require_online_cpus(4) != 0)
     {
         serial_write_string(
-            "[SCHED-MIGRATION-STRESS] CPU0-CPU3 not online\n"
+            "[SCHED-MIGRATION-STRESS] SKIPPED: need >=4 online CPUs\n"
         );
 
-        return -1;
+        return 0;
     }
 
     process_t *process =
@@ -1477,18 +1496,17 @@ static int scheduler_migration_self_test(void)
      * is outside the thread's affinity mask.
      */
 
-    if (cpu_get(0) == 0 ||
-        cpu_get(1) == 0 ||
-        cpu_get(2) == 0 ||
-        !cpu_get(0)->online ||
-        !cpu_get(1)->online ||
-        !cpu_get(2)->online)
+    /*
+     * Migration path is CPU0 -> CPU1 -> CPU2 -> CPU0, so three
+     * online CPUs are required. Skip on narrower SMP configs.
+     */
+    if (scheduler_require_online_cpus(3) != 0)
     {
         serial_write_string(
-            "[SCHED-MIGRATION] CPU0/CPU1/CPU2 not online\n"
+            "[SCHED-MIGRATION] SKIPPED: need >=3 online CPUs\n"
         );
 
-        return -1;
+        return 0;
     }
 
     process_t *process =
@@ -1959,19 +1977,17 @@ static void scheduler_integrated_controller_run(void)
 
 static int scheduler_integrated_start(void)
 {
-    if (cpu_get(0) == 0 ||
-        cpu_get(1) == 0 ||
-        cpu_get(2) == 0 ||
-        cpu_get(3) == 0 ||
-        !cpu_get(0)->online ||
-        !cpu_get(1)->online ||
-        !cpu_get(2)->online ||
-        !cpu_get(3)->online)
+    /*
+     * Integrated SMP workload pins one worker per CPU across
+     * CPU0..CPU3. Skip when fewer than four CPUs are online.
+     * (Caller already ignores the return code; keep skip explicit.)
+     */
+    if (scheduler_require_online_cpus(4) != 0)
     {
         serial_write_string(
-            "[BITEOS-INTEGRATED] CPU0-CPU3 not online\n"
+            "[BITEOS-INTEGRATED] SKIPPED: need >=4 online CPUs\n"
         );
-        return -1;
+        return 0;
     }
 
     process_t *processes[SCHED_INTEGRATED_WORKER_COUNT + 2] = { 0 };
