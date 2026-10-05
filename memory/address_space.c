@@ -13,6 +13,7 @@
 #include "process.h"
 #include "thread.h"
 #include "scheduler.h"
+#include "tlb.h"
 
 /*
  * ============================================================
@@ -765,6 +766,22 @@ int address_space_validate_user(
  * 4. Zero PML4Es, free PDPT table frames.
  */
 
+
+/*
+ * Canonical linear VA for lower-half 4-level indices (pml4 < 256).
+ */
+static uint64_t address_space_va_from_indices(
+    uint64_t pml4_idx,
+    uint64_t pdpt_idx,
+    uint64_t pd_idx,
+    uint64_t pt_idx)
+{
+    return (pml4_idx << 39) |
+           (pdpt_idx << 30) |
+           (pd_idx << 21) |
+           (pt_idx << 12);
+}
+
 int address_space_reclaim_user(
     address_space_t *space)
 {
@@ -826,6 +843,12 @@ int address_space_reclaim_user(
 
     /*
      * Phase 3: Destructive bottom-up deallocation (exclusive owner).
+     *
+     * Each present leaf PTE is cleared and flushed with
+     * tlb_shootdown_page() before pmm_free_page(), matching the
+     * VMM unmap order (unlock/clear → shootdown → reuse).
+     * Intermediate PD/PT/PDPT frames are freed only after all
+     * descendant leaves have been shot down.
      */
 
     uint64_t *root_pml4 = table_from_physical(space->pml4_physical);
@@ -870,13 +893,23 @@ int address_space_reclaim_user(
                         continue;
 
                     uint64_t frame_phys = pt_entry & ADDRESS_SPACE_PAGE_MASK;
+                    uint64_t va = address_space_va_from_indices(
+                        pml4_idx,
+                        pdpt_idx,
+                        pd_idx,
+                        pt_idx);
+
+                    /*
+                     * Clear PTE, shoot down TLBs, then free the frame.
+                     * Was free-then-clear with no shootdown (0e819e8 residual):
+                     * remote stale TLB could hit a recycled frame.
+                     */
+                    pt[pt_idx] = 0;
+                    tlb_shootdown_page(va);
 
                     /* Hardware VGA mapping (0x000B8000) is reserved MMIO: never free through PMM */
                     if (frame_phys == ADDRESS_SPACE_VGA_PHYSICAL)
-                    {
-                        pt[pt_idx] = 0;
                         continue;
-                    }
 
                     if (pt_entry & VMM_PAGE_USER)
                     {
@@ -895,8 +928,6 @@ int address_space_reclaim_user(
                             return -2;
                         }
                     }
-
-                    pt[pt_idx] = 0;
                 }
 
                 /* PT table entries all processed: free PT frame */
