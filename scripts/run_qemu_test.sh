@@ -125,11 +125,43 @@ START_TIME=$SECONDS
 LAST_LINE=0
 STATUS="RUNNING"
 
-# Regex for genuine test failures and kernel crashes.
-# Note: Negative test suites (e.g. address_space_failure_atomicity) legitimately exercise
-# pre-validation rejections which log "reclaim_user pre-validation FAILED".
-# That is filtered out below to avoid false positives.
-FAIL_PATTERN='(\[PANIC\]|KERNEL PANIC|\[TEST\] ERROR|\[REAPER\] ERROR|SELF-TEST FAILED|self-test FAILED|setup FAILED|benchmark FAILED|BOOT TEST FAILED|RESULT -> FAIL|RESULT -> INVALID| -> STALE \(FAIL\)|\bFAIL\b)'
+# Evaluate serial log for genuine test failures and kernel crashes.
+# Negative test suites legitimately exercise:
+# 1. Pre-validation rejections which log "reclaim_user pre-validation FAILED".
+# 2. Destructive teardown fault injection which logs
+#    "[REAPER] ERROR: address space corrupt during teardown (space quarantined)"
+#    immediately following "AS: FAULT INJECTED during data frame free - space marked CORRUPT".
+# find_fatal_failures suppresses this reaper error only when it occurs within the valid
+# fault-injection window (resetting immediately upon use), ensuring any unexpected occurrences
+# or unrelated reaper errors still trigger a test failure.
+find_fatal_failures() {
+    local log_file="$1"
+    awk '
+    BEGIN { fault_window = 0 }
+    {
+        if ($0 ~ /AS: FAULT INJECTED during data frame free - space marked CORRUPT/) {
+            fault_window = 3;
+            next;
+        }
+
+        if ($0 ~ /(\[PANIC\]|KERNEL PANIC|\[TEST\] ERROR|\[REAPER\] ERROR|SELF-TEST FAILED|self-test FAILED|setup FAILED|benchmark FAILED|BOOT TEST FAILED|RESULT -> FAIL|RESULT -> INVALID| -> STALE \(FAIL\)|\bFAIL\b)/) {
+            if ($0 ~ /reclaim_user pre-validation FAILED/) {
+                if (fault_window > 0) fault_window--;
+                next;
+            }
+            if ($0 ~ /\[REAPER\] ERROR: address space corrupt during teardown \(space quarantined\)/ && fault_window > 0) {
+                fault_window = 0;
+                next;
+            }
+            print $0;
+        }
+
+        if (fault_window > 0) {
+            fault_window--;
+        }
+    }
+    ' "$log_file" 2>/dev/null
+}
 
 while [[ "$STATUS" == "RUNNING" ]]; do
     ELAPSED=$(( SECONDS - START_TIME ))
@@ -145,8 +177,7 @@ while [[ "$STATUS" == "RUNNING" ]]; do
 
     # Check for genuine failures in the log
     if [[ -f "$LOG" ]]; then
-        if grep -E "$FAIL_PATTERN" "$LOG" 2>/dev/null \
-           | grep -v 'reclaim_user pre-validation FAILED' >/dev/null; then
+        if find_fatal_failures "$LOG" | grep -q .; then
             STATUS="FAILED"
             break
         fi
@@ -217,8 +248,7 @@ case "$STATUS" in
     FAILED)
         echo "[TEST-RUNNER] RESULT: FAIL"
         echo "Fatal failure marker detected in serial output:"
-        grep -E "$FAIL_PATTERN" "$LOG" 2>/dev/null \
-            | grep -v 'reclaim_user pre-validation FAILED' || true
+        find_fatal_failures "$LOG" || true
         echo "Log saved at: $LOG"
         echo "============================================================"
         exit 1
