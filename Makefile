@@ -60,7 +60,7 @@ ASM_OBJECTS = $(ASM_SOURCES:.asm=.o)
 DEPS = $(C_OBJECTS:.o=.d)
 
 
-.PHONY: all iso run run-notest debug gdb clean biteos-config
+.PHONY: all iso run run-notest debug gdb clean biteos-config test test-notest
 
 
 # Keep include/biteos_config.h in sync with BITEOS_SELFTEST so dependents rebuild.
@@ -115,6 +115,8 @@ MicroKernel.iso: kernel.bin boot/grub.cfg
 # Prefer 4 so `make run` matches what the kernel tests gate on.
 # Override with: make run SMP=2
 SMP ?= 4
+QEMU_TIMEOUT ?= 25
+TEST_RUNNER  ?= scripts/run_qemu_test.sh
 
 run: MicroKernel.iso
 	qemu-system-x86_64 \
@@ -133,6 +135,17 @@ run-notest:
 		-boot d \
 		-smp $(SMP) \
 		-serial file:serial-notest.log
+
+
+# Automated headless test suite runs (CI / batch testing)
+test: MicroKernel.iso
+	@bash $(TEST_RUNNER) --iso MicroKernel.iso --smp $(SMP) --timeout $(QEMU_TIMEOUT) --log serial.log --mode selftest
+
+
+test-notest:
+	$(MAKE) biteos-config BITEOS_SELFTEST=0
+	$(MAKE) MicroKernel.iso BITEOS_SELFTEST=0
+	@bash $(TEST_RUNNER) --iso MicroKernel.iso --smp $(SMP) --timeout $(QEMU_TIMEOUT) --log serial-notest.log --mode notest
 
 
 debug: MicroKernel.iso
@@ -155,7 +168,9 @@ clean:
 	      $(ASM_OBJECTS) \
 	      $(DEPS) \
 	      kernel.bin \
-	      MicroKernel.iso
+	      MicroKernel.iso \
+	      serial.log \
+	      serial-notest.log
 
 	rm -rf iso
 
