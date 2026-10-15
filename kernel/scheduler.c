@@ -586,12 +586,13 @@ int scheduler_add_thread(
  * ============================================================
  */
 
-int scheduler_remove_thread(
-    thread_t *thread
+int scheduler_remove_thread_cpu(
+    thread_t *thread,
+    uint32_t cpu_id
 )
 {
     cpu_t *cpu =
-        cpu_current();
+        cpu_get((uint64_t)cpu_id);
 
     if (cpu == 0 ||
         thread == 0)
@@ -626,6 +627,24 @@ int scheduler_remove_thread(
     );
 
     return result;
+}
+
+int scheduler_remove_thread(
+    thread_t *thread
+)
+{
+    cpu_t *cpu =
+        cpu_current();
+
+    if (cpu == 0)
+    {
+        return -1;
+    }
+
+    return scheduler_remove_thread_cpu(
+        thread,
+        (uint32_t)cpu->id
+    );
 }
 
 

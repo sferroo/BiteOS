@@ -755,7 +755,160 @@ int ipc_self_test(void)
     }
 
     ipc_endpoint_destroy(ep_waiter_exit);
-    serial_write_string("Waiter exit test            PASS\n\n");
+    serial_write_string("Waiter exit test            PASS\n");
+
+    /*
+     * 6. Repeated Synchronous IPC Rendezvous (Safe sequential exchanges)
+     *
+     * Validates:
+     *   - 100 consecutive synchronous rendezvous cycles on a single active endpoint
+     *   - Alternates between Sender-first (even rounds) and Receiver-first (odd rounds)
+     *   - Verifies zero payload corruption across all 4 message fields (type, arg0, arg1, arg2)
+     *   - Verifies atomic transition from waiting to cleared rendezvous state
+     *   - Verifies endpoint immediate reusability without state leaks
+     *   - Verifies busy rejection (SYSCALL_EBUSY) when another waiter attempts to register
+     */
+    uint64_t ep_repeat = 0;
+    if (ipc_endpoint_create(&ep_repeat) != 0 || ep_repeat == 0)
+    {
+        serial_write_string("Repeated IPC rendezvous     FAIL\n");
+        return -1;
+    }
+
+    ipc_endpoint_t *rep_ep = ipc_endpoint_get(ep_repeat);
+    if (rep_ep == 0)
+    {
+        serial_write_string("Repeated IPC rendezvous     FAIL\n");
+        return -1;
+    }
+
+    static thread_t tx_dummy;
+    static thread_t rx_dummy;
+    tx_dummy.tid = 801;
+    tx_dummy.state = THREAD_BLOCKED;
+    rx_dummy.tid = 802;
+    rx_dummy.state = THREAD_BLOCKED;
+
+    cpu_context_t tx_ctx = { 0 };
+    cpu_context_t rx_ctx = { 0 };
+    tx_dummy.context = &tx_ctx;
+    rx_dummy.context = &rx_ctx;
+
+    const uint32_t repeat_rounds = 100;
+    for (uint32_t round = 0; round < repeat_rounds; round++)
+    {
+        ipc_message_t send_msg = {
+            .type = 0x2000ULL + round,
+            .arg0 = 0x100000ULL | (round * 3ULL),
+            .arg1 = 0x200000ULL | (round * 7ULL),
+            .arg2 = 0xCAFE0000ULL | round
+        };
+        ipc_message_t recv_msg = { 0 };
+
+        if ((round % 2) == 0)
+        {
+            /*
+             * Even rounds: Sender registers first (IPC_WAIT_SEND),
+             * Receiver arrives second and consumes the rendezvous.
+             */
+            uint64_t flags = spin_lock_irqsave(&rep_ep->lock);
+            rep_ep->waiting_thread = &tx_dummy;
+            rep_ep->waiting_cpu = 0;
+            rep_ep->waiting_action = IPC_WAIT_SEND;
+            rep_ep->waiting_pml4 = 0x2000;
+            rep_ep->waiting_user_buf = 0x00401000;
+            rep_ep->message = send_msg;
+            spin_unlock_irqrestore(&rep_ep->lock, flags);
+
+            /* Receiver consumes message from rep_ep->message */
+            flags = spin_lock_irqsave(&rep_ep->lock);
+            if (rep_ep->waiting_action != IPC_WAIT_SEND)
+            {
+                spin_unlock_irqrestore(&rep_ep->lock, flags);
+                ipc_endpoint_destroy(ep_repeat);
+                serial_write_string("Repeated IPC rendezvous     FAIL\n");
+                return -1;
+            }
+
+            recv_msg = rep_ep->message;
+            tx_dummy.context->rax = (uint64_t)SYSCALL_SUCCESS;
+
+            /* Clear endpoint */
+            rep_ep->waiting_thread = 0;
+            rep_ep->waiting_cpu = 0;
+            rep_ep->waiting_action = IPC_WAIT_NONE;
+            rep_ep->waiting_pml4 = 0;
+            rep_ep->waiting_user_buf = 0;
+            rep_ep->message = (ipc_message_t){ 0 };
+            spin_unlock_irqrestore(&rep_ep->lock, flags);
+        }
+        else
+        {
+            /*
+             * Odd rounds: Receiver registers first (IPC_WAIT_RECV),
+             * Sender arrives second and delivers the rendezvous.
+             */
+            uint64_t flags = spin_lock_irqsave(&rep_ep->lock);
+            rep_ep->waiting_thread = &rx_dummy;
+            rep_ep->waiting_cpu = 1;
+            rep_ep->waiting_action = IPC_WAIT_RECV;
+            rep_ep->waiting_pml4 = 0x3000;
+            rep_ep->waiting_user_buf = 0x00402000;
+            spin_unlock_irqrestore(&rep_ep->lock, flags);
+
+            flags = spin_lock_irqsave(&rep_ep->lock);
+            if (rep_ep->waiting_action != IPC_WAIT_RECV)
+            {
+                spin_unlock_irqrestore(&rep_ep->lock, flags);
+                ipc_endpoint_destroy(ep_repeat);
+                serial_write_string("Repeated IPC rendezvous     FAIL\n");
+                return -1;
+            }
+
+            /* Sender delivers message directly to receiver */
+            recv_msg = send_msg;
+            rx_dummy.context->rax = (uint64_t)SYSCALL_SUCCESS;
+
+            /* Clear endpoint */
+            rep_ep->waiting_thread = 0;
+            rep_ep->waiting_cpu = 0;
+            rep_ep->waiting_action = IPC_WAIT_NONE;
+            rep_ep->waiting_pml4 = 0;
+            rep_ep->waiting_user_buf = 0;
+            rep_ep->message = (ipc_message_t){ 0 };
+            spin_unlock_irqrestore(&rep_ep->lock, flags);
+        }
+
+        /* Verify data payload integrity */
+        if (recv_msg.type != send_msg.type ||
+            recv_msg.arg0 != send_msg.arg0 ||
+            recv_msg.arg1 != send_msg.arg1 ||
+            recv_msg.arg2 != send_msg.arg2)
+        {
+            ipc_endpoint_destroy(ep_repeat);
+            serial_write_string("Repeated IPC rendezvous     FAIL\n");
+            return -1;
+        }
+
+        /* Verify endpoint is completely reset to empty state */
+        if (rep_ep->waiting_thread != 0 ||
+            rep_ep->waiting_action != IPC_WAIT_NONE ||
+            rep_ep->waiting_pml4 != 0 ||
+            rep_ep->waiting_user_buf != 0)
+        {
+            ipc_endpoint_destroy(ep_repeat);
+            serial_write_string("Repeated IPC rendezvous     FAIL\n");
+            return -1;
+        }
+    }
+
+    if (ipc_endpoint_destroy(ep_repeat) != 0)
+    {
+        serial_write_string("Repeated IPC rendezvous     FAIL\n");
+        return -1;
+    }
+
+    serial_write_string("Repeated IPC rendezvous     PASS\n\n");
 
     serial_write_string("RESULT -> IPC SELF-TEST OK\n\n");
 

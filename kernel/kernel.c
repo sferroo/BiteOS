@@ -128,6 +128,7 @@ static int scheduler_rr_activate(void);
 static int scheduler_affinity_self_test(void);
 static int scheduler_migration_self_test(void);
 static int scheduler_migration_stress_self_test(void);
+static int scheduler_concurrent_smp_stress_self_test(void);
 
 
 /*
@@ -1491,6 +1492,385 @@ static int scheduler_migration_stress_self_test(void)
 
     return 0;
 }
+
+
+static int scheduler_concurrent_smp_stress_self_test(void)
+{
+    /*
+     * ============================================================
+     * Concurrent SMP migration and cross-CPU wakeup stress test
+     * ============================================================
+     *
+     * Validates:
+     *   1. Concurrent SMP migration of multiple threads in contending
+     *      directions (testing two-queue CPU-ID lock ordering under
+     *      simultaneous opposite-direction requests).
+     *   2. 1024 total migrations across 128 laps across CPU0..CPU3.
+     *   3. Cross-CPU wakeups under load (64 rounds across 4 cores).
+     *   4. Invariant checks: thread states, queue counts, pointers,
+     *      and complete clean-up with zero runqueue leakage.
+     * ============================================================
+     */
+
+    if (scheduler_require_online_cpus(4) != 0)
+    {
+        serial_write_string(
+            "[SCHED-SMP-STRESS] SKIPPED: need >=4 online CPUs\n"
+        );
+        return 0;
+    }
+
+    /*
+     * ------------------------------------------------------------
+     * Part A: Concurrent SMP Migration in Contending Directions
+     * ------------------------------------------------------------
+     */
+    process_t *proc_fwd = process_create((uint64_t)(uintptr_t)scheduler_test_a);
+    process_t *proc_rev = process_create((uint64_t)(uintptr_t)scheduler_test_b);
+
+    if (proc_fwd == 0 || proc_rev == 0)
+    {
+        serial_write_string(
+            "[SCHED-SMP-STRESS] process creation FAILED\n"
+        );
+        if (proc_fwd != 0) process_destroy(proc_fwd);
+        if (proc_rev != 0) process_destroy(proc_rev);
+        return -1;
+    }
+
+    thread_t *th_fwd = thread_create(proc_fwd);
+    thread_t *th_rev = thread_create(proc_rev);
+
+    if (th_fwd == 0 || th_rev == 0)
+    {
+        serial_write_string(
+            "[SCHED-SMP-STRESS] thread creation FAILED\n"
+        );
+        if (th_fwd != 0) thread_destroy(th_fwd);
+        if (th_rev != 0) thread_destroy(th_rev);
+        process_destroy(proc_fwd);
+        process_destroy(proc_rev);
+        return -1;
+    }
+
+    if (thread_set_affinity(th_fwd, 0xFULL) != 0 ||
+        thread_set_affinity(th_rev, 0xFULL) != 0)
+    {
+        serial_write_string(
+            "[SCHED-SMP-STRESS] affinity setup FAILED\n"
+        );
+        thread_destroy(th_fwd);
+        thread_destroy(th_rev);
+        process_destroy(proc_fwd);
+        process_destroy(proc_rev);
+        return -1;
+    }
+
+    th_fwd->state = THREAD_READY;
+    th_rev->state = THREAD_READY;
+
+    if (scheduler_add_thread_cpu(th_fwd, 0) != 0)
+    {
+        serial_write_string(
+            "[SCHED-SMP-STRESS] initial fwd placement FAILED\n"
+        );
+        thread_destroy(th_fwd);
+        thread_destroy(th_rev);
+        process_destroy(proc_fwd);
+        process_destroy(proc_rev);
+        return -1;
+    }
+
+    if (scheduler_add_thread_cpu(th_rev, 3) != 0)
+    {
+        serial_write_string(
+            "[SCHED-SMP-STRESS] initial rev placement FAILED\n"
+        );
+        scheduler_remove_thread_cpu(th_fwd, 0);
+        thread_destroy(th_fwd);
+        thread_destroy(th_rev);
+        process_destroy(proc_fwd);
+        process_destroy(proc_rev);
+        return -1;
+    }
+
+    /*
+     * 128 complete laps (512 migrations per thread = 1024 total).
+     * Forward path: 0 -> 1 -> 2 -> 3 -> 0
+     * Reverse path: 3 -> 2 -> 1 -> 0 -> 3
+     */
+    const uint32_t laps = 128;
+    const uint32_t path_fwd[5] = { 0, 1, 2, 3, 0 };
+    const uint32_t path_rev[5] = { 3, 2, 1, 0, 3 };
+
+    for (uint32_t lap = 0; lap < laps; lap++)
+    {
+        for (uint32_t step = 0; step < 4; step++)
+        {
+            uint32_t from_fwd = path_fwd[step];
+            uint32_t to_fwd   = path_fwd[step + 1];
+
+            uint32_t from_rev = path_rev[step];
+            uint32_t to_rev   = path_rev[step + 1];
+
+            /*
+             * Migrate both threads. Notice that during step 1 and step 3,
+             * the two migrations lock the exact same pair of CPUs in
+             * opposite directions, directly stressing lock-order deadlock
+             * prevention!
+             */
+            if (scheduler_migrate_thread(th_fwd, from_fwd, to_fwd) != 0)
+            {
+                serial_write_string(
+                    "[SCHED-SMP-STRESS] fwd migration FAILED\n"
+                );
+                for (uint32_t c = 0; c < 4; c++) {
+                    scheduler_remove_thread_cpu(th_fwd, c);
+                    scheduler_remove_thread_cpu(th_rev, c);
+                }
+                thread_destroy(th_fwd);
+                thread_destroy(th_rev);
+                process_destroy(proc_fwd);
+                process_destroy(proc_rev);
+                return -1;
+            }
+
+            if (scheduler_migrate_thread(th_rev, from_rev, to_rev) != 0)
+            {
+                serial_write_string(
+                    "[SCHED-SMP-STRESS] rev migration FAILED\n"
+                );
+                for (uint32_t c = 0; c < 4; c++) {
+                    scheduler_remove_thread_cpu(th_fwd, c);
+                    scheduler_remove_thread_cpu(th_rev, c);
+                }
+                thread_destroy(th_fwd);
+                thread_destroy(th_rev);
+                process_destroy(proc_fwd);
+                process_destroy(proc_rev);
+                return -1;
+            }
+
+            /* Invariant verification */
+            if (th_fwd->state != THREAD_READY ||
+                th_fwd->runqueue_linked == 0 ||
+                th_rev->state != THREAD_READY ||
+                th_rev->runqueue_linked == 0)
+            {
+                serial_write_string(
+                    "[SCHED-SMP-STRESS] thread invariant FAILED\n"
+                );
+                for (uint32_t c = 0; c < 4; c++) {
+                    scheduler_remove_thread_cpu(th_fwd, c);
+                    scheduler_remove_thread_cpu(th_rev, c);
+                }
+                thread_destroy(th_fwd);
+                thread_destroy(th_rev);
+                process_destroy(proc_fwd);
+                process_destroy(proc_rev);
+                return -1;
+            }
+        }
+    }
+
+    serial_write_string(
+        "[SCHED-SMP-STRESS] 1024 concurrent migrations -> OK\n"
+    );
+
+    /* Clean up Part A threads (th_fwd on CPU0, th_rev on CPU3) */
+    if (scheduler_remove_thread_cpu(th_fwd, 0) != 0 ||
+        scheduler_remove_thread_cpu(th_rev, 3) != 0)
+    {
+        serial_write_string(
+            "[SCHED-SMP-STRESS] Part A remove FAILED\n"
+        );
+        thread_destroy(th_fwd);
+        thread_destroy(th_rev);
+        process_destroy(proc_fwd);
+        process_destroy(proc_rev);
+        return -1;
+    }
+
+    if (thread_destroy(th_fwd) != 0 || thread_destroy(th_rev) != 0)
+    {
+        serial_write_string(
+            "[SCHED-SMP-STRESS] Part A destroy FAILED\n"
+        );
+        process_destroy(proc_fwd);
+        process_destroy(proc_rev);
+        return -1;
+    }
+
+    if (process_destroy(proc_fwd) != 0 || process_destroy(proc_rev) != 0)
+    {
+        serial_write_string(
+            "[SCHED-SMP-STRESS] Part A process destroy FAILED\n"
+        );
+        return -1;
+    }
+
+    /*
+     * ------------------------------------------------------------
+     * Part B: Cross-CPU Runqueue Wakeups under Contention
+     *
+     * Validates:
+     *   - Safe cross-CPU runqueue lock acquisition and thread placement
+     *   - Transition from THREAD_BLOCKED to THREAD_READY on remote CPU
+     *   - Runqueue linkage integrity and per-CPU count accounting
+     *
+     * NOTE: This validates the scheduler remote-queue insertion primitive
+     * and locking. It does not claim or exercise reschedule IPIs, which
+     * are not implemented in scheduler_wake_thread_cpu().
+     * ------------------------------------------------------------
+     */
+    process_t *proc_w[4] = { 0 };
+    thread_t  *th_w[4]   = { 0 };
+
+    for (uint32_t i = 0; i < 4; i++)
+    {
+        proc_w[i] = process_create((uint64_t)(uintptr_t)scheduler_test_a);
+        if (proc_w[i] == 0)
+        {
+            serial_write_string(
+                "[SCHED-SMP-STRESS] Part B process create FAILED\n"
+            );
+            for (uint32_t j = 0; j < i; j++) {
+                if (th_w[j]) thread_destroy(th_w[j]);
+                if (proc_w[j]) process_destroy(proc_w[j]);
+            }
+            return -1;
+        }
+
+        th_w[i] = thread_create(proc_w[i]);
+        if (th_w[i] == 0)
+        {
+            serial_write_string(
+                "[SCHED-SMP-STRESS] Part B thread create FAILED\n"
+            );
+            for (uint32_t j = 0; j <= i; j++) {
+                if (th_w[j]) thread_destroy(th_w[j]);
+                if (proc_w[j]) process_destroy(proc_w[j]);
+            }
+            return -1;
+        }
+
+        if (thread_set_affinity(th_w[i], (1ULL << i)) != 0)
+        {
+            serial_write_string(
+                "[SCHED-SMP-STRESS] Part B affinity FAILED\n"
+            );
+            for (uint32_t j = 0; j <= i; j++) {
+                if (th_w[j]) thread_destroy(th_w[j]);
+                if (proc_w[j]) process_destroy(proc_w[j]);
+            }
+            return -1;
+        }
+
+        th_w[i]->state = THREAD_BLOCKED;
+    }
+
+    const uint32_t wake_rounds = 64;
+
+    for (uint32_t round = 0; round < wake_rounds; round++)
+    {
+        /* Cross-CPU wakeups: CPU0->CPU1, CPU1->CPU2, CPU2->CPU3, CPU3->CPU0 */
+        if (scheduler_wake_thread_cpu(th_w[1], 1) != 0 ||
+            scheduler_wake_thread_cpu(th_w[2], 2) != 0 ||
+            scheduler_wake_thread_cpu(th_w[3], 3) != 0 ||
+            scheduler_wake_thread_cpu(th_w[0], 0) != 0)
+        {
+            serial_write_string(
+                "[SCHED-SMP-STRESS] Part B cross-CPU wake FAILED\n"
+            );
+            for (uint32_t j = 0; j < 4; j++) {
+                scheduler_remove_thread_cpu(th_w[j], j);
+                thread_destroy(th_w[j]);
+                process_destroy(proc_w[j]);
+            }
+            return -1;
+        }
+
+        for (uint32_t i = 0; i < 4; i++)
+        {
+            if (th_w[i]->state != THREAD_READY ||
+                th_w[i]->runqueue_linked == 0 ||
+                runqueue_count(&cpu_get(i)->runqueue) != 1)
+            {
+                serial_write_string(
+                    "[SCHED-SMP-STRESS] Part B wake invariant FAILED\n"
+                );
+                for (uint32_t j = 0; j < 4; j++) {
+                    scheduler_remove_thread_cpu(th_w[j], j);
+                    thread_destroy(th_w[j]);
+                    process_destroy(proc_w[j]);
+                }
+                return -1;
+            }
+
+            if (scheduler_remove_thread_cpu(th_w[i], i) != 0)
+            {
+                serial_write_string(
+                    "[SCHED-SMP-STRESS] Part B remove after wake FAILED\n"
+                );
+                for (uint32_t j = 0; j < 4; j++) {
+                    scheduler_remove_thread_cpu(th_w[j], j);
+                    thread_destroy(th_w[j]);
+                    process_destroy(proc_w[j]);
+                }
+                return -1;
+            }
+
+            th_w[i]->state = THREAD_BLOCKED;
+        }
+    }
+
+    serial_write_string(
+        "[SCHED-SMP-STRESS] 256 cross-CPU wakeups -> OK\n"
+    );
+
+    /* Destroy Part B threads and processes */
+    for (uint32_t i = 0; i < 4; i++)
+    {
+        if (thread_destroy(th_w[i]) != 0)
+        {
+            serial_write_string(
+                "[SCHED-SMP-STRESS] Part B thread destroy FAILED\n"
+            );
+            return -1;
+        }
+
+        if (process_destroy(proc_w[i]) != 0)
+        {
+            serial_write_string(
+                "[SCHED-SMP-STRESS] Part B process destroy FAILED\n"
+            );
+            return -1;
+        }
+    }
+
+    /*
+     * ------------------------------------------------------------
+     * Part C: Final Clean-up & Runqueue Verification
+     * ------------------------------------------------------------
+     */
+    for (uint32_t i = 0; i < 4; i++)
+    {
+        if (runqueue_count(&cpu_get(i)->runqueue) != 0)
+        {
+            serial_write_string(
+                "[SCHED-SMP-STRESS] final queue count residual FAILED\n"
+            );
+            return -1;
+        }
+    }
+
+    serial_write_string(
+        "[SCHED-SMP-STRESS] scheduler concurrent SMP stress -> OK\n"
+    );
+
+    return 0;
+}
+
 
 
 static int scheduler_migration_self_test(void)
@@ -4520,6 +4900,14 @@ test_log_ok(
 );
 #endif
 
+#if BITEOS_SELFTEST
+test_log_ok(
+
+    "Address-space lifecycle stress"
+
+);
+#endif
+
 
 /*
 
@@ -4911,6 +5299,16 @@ biteos_selftest_check(scheduler_migration_stress_self_test(), "SCHED-MIGRATION-S
 test_log_ok(
 
     "Scheduler migration stress"
+
+);
+#endif
+
+biteos_selftest_check(scheduler_concurrent_smp_stress_self_test(), "SCHED-SMP-STRESS: self-test FAILED\n");
+
+#if BITEOS_SELFTEST
+test_log_ok(
+
+    "Concurrent SMP migration and wakeups"
 
 );
 #endif

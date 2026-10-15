@@ -82,6 +82,10 @@ int address_space_reaper_fault_self_test(
     void
 );
 
+int address_space_lifecycle_stress_self_test(
+    void
+);
+
 
 /*
  * ============================================================

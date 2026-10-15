@@ -234,6 +234,7 @@ uint64_t runqueue_priority_count(
  */
 
 int runqueue_self_test(void);
+int runqueue_stress_self_test(void);
 
 
 #endif

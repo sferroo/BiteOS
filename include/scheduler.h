@@ -126,6 +126,16 @@ int scheduler_remove_thread(
     thread_t *thread
 );
 
+/**
+ * Remove a thread from a specific CPU runqueue.
+ *
+ * SMP version of scheduler_remove_thread().
+ */
+int scheduler_remove_thread_cpu(
+    thread_t *thread,
+    uint32_t cpu_id
+);
+
 
 /**
  * ============================================================

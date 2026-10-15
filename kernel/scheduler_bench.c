@@ -1041,6 +1041,207 @@ static int benchmark_tsc_test(void)
 
 /*
  * ============================================================
+ * Runqueue stress benchmark test
+ * ============================================================
+ */
+
+static int benchmark_runqueue_stress_test(void)
+{
+    serial_write_string(
+        "[BENCH] Runqueue stress (capacity, wrap-around, integrity)\n"
+    );
+
+    if (runqueue_stress_self_test() != 0)
+    {
+        serial_write_string(
+            "[BENCH] Runqueue stress FAILED\n"
+        );
+
+        return -1;
+    }
+
+    serial_write_string(
+        "[BENCH] Runqueue stress -> OK\n"
+    );
+
+    return 0;
+}
+
+
+/*
+ * ============================================================
+ * Scheduler progress simulation under contention test
+ * ============================================================
+ *
+ * NOTE: This is an algorithmic preemption simulation running on
+ * a dedicated runqueue during early boot (prior to STI/timers).
+ * It validates queue rotation fairness and starvation avoidance
+ * without executing live preemptive kernel threads.
+ *
+ * Validates:
+ *   1. Bounded progress for 8 competing threads on the runqueue
+ *   2. Non-zero forward progress for every thread (no starvation)
+ *   3. Round-robin fairness (max spread <= 1 across 500 simulated cycles)
+ *   4. Consistent state transitions across simulated preemption
+ * ============================================================
+ */
+
+#define PROGRESS_THREAD_COUNT 8ULL
+#define PROGRESS_CYCLES       500ULL
+
+static int benchmark_scheduler_progress_test(void)
+{
+    serial_write_string(
+        "[BENCH] Scheduler progress simulation under contention\n"
+    );
+
+    static runqueue_t queue;
+    runqueue_init(&queue);
+
+    static thread_t threads[PROGRESS_THREAD_COUNT];
+    uint64_t progress[PROGRESS_THREAD_COUNT] = { 0 };
+
+    /* Populate runqueue with equal priority threads */
+    for (uint64_t i = 0; i < PROGRESS_THREAD_COUNT; i++)
+    {
+        threads[i].tid = 500ULL + i;
+        threads[i].priority = 0;
+        threads[i].state = THREAD_READY;
+        threads[i].runqueue_next = 0;
+        threads[i].runqueue_prev = 0;
+        threads[i].runqueue_linked = 0;
+
+        if (runqueue_add(&queue, &threads[i]) != 0)
+        {
+            serial_write_string(
+                "[BENCH] Progress thread add FAILED\n"
+            );
+            return -1;
+        }
+    }
+
+    thread_t *current_running = 0;
+
+    /*
+     * Simulate 500 scheduler tick preemption cycles:
+     *
+     *   1. If current_running != 0, expire its time slice:
+     *      it transitions from THREAD_RUNNING back to THREAD_READY.
+     *   2. runqueue_next() selects the next runnable thread.
+     *   3. Next thread transitions from THREAD_READY to THREAD_RUNNING
+     *      and accounts its progress slice.
+     */
+    for (uint64_t cycle = 0; cycle < PROGRESS_CYCLES; cycle++)
+    {
+        if (current_running != 0)
+        {
+            current_running->state = THREAD_READY;
+        }
+
+        thread_t *next = runqueue_next(&queue);
+        if (next == 0)
+        {
+            serial_write_string(
+                "[BENCH] Progress selection FAILED (null)\n"
+            );
+            return -1;
+        }
+
+        next->state = THREAD_RUNNING;
+        current_running = next;
+
+        /* Identify thread index and record progress */
+        uint64_t idx = next->tid - 500ULL;
+        if (idx >= PROGRESS_THREAD_COUNT)
+        {
+            serial_write_string(
+                "[BENCH] Progress thread TID corrupted FAILED\n"
+            );
+            return -1;
+        }
+
+        progress[idx]++;
+    }
+
+    /* Verify no starvation and bound spread */
+    uint64_t min_prog = progress[0];
+    uint64_t max_prog = progress[0];
+
+    for (uint64_t i = 0; i < PROGRESS_THREAD_COUNT; i++)
+    {
+        if (progress[i] == 0)
+        {
+            serial_write_string(
+                "[BENCH] Progress starvation detected FAILED\n"
+            );
+            return -1;
+        }
+
+        if (progress[i] < min_prog)
+            min_prog = progress[i];
+
+        if (progress[i] > max_prog)
+            max_prog = progress[i];
+    }
+
+    if ((max_prog - min_prog) > 1ULL)
+    {
+        serial_write_string(
+            "[BENCH] Progress fairness spread exceeds bound FAILED\n"
+        );
+        return -1;
+    }
+
+    /* Cleanup */
+    for (uint64_t i = 0; i < PROGRESS_THREAD_COUNT; i++)
+    {
+        if (runqueue_remove(&queue, &threads[i]) != 0)
+        {
+            serial_write_string(
+                "[BENCH] Progress cleanup FAILED\n"
+            );
+            return -1;
+        }
+    }
+
+    serial_write_string(
+        "[BENCH] Scheduler progress simulation under contention -> OK\n"
+    );
+
+    return 0;
+}
+
+
+/*
+ * ============================================================
+ * Latency Benchmark Reporting
+ * ============================================================
+ *
+ * In accordance with Phase 2 requirements, benchmarks that cannot
+ * be cleanly isolated without confounding system-level overhead are
+ * explicitly reported as PENDING, avoiding misleading measurements.
+ * ============================================================
+ */
+
+static void benchmark_latency_report(void)
+{
+    serial_write_string(
+        "[BENCH] Context-switch latency: PENDING (requires dedicated cycle isolation)\n"
+    );
+    serial_write_string(
+        "[BENCH] Yield latency:          PENDING (voluntary yield syscall not yet implemented)\n"
+    );
+    serial_write_string(
+        "[BENCH] Migration latency:      PENDING (evaluated under SMP stress test)\n"
+    );
+    serial_write_string(
+        "[BENCH] IPC round-trip latency: PENDING (evaluated under Ring 3 rendezvous)\n"
+    );
+}
+
+
+/*
+ * ============================================================
  * Main scheduler benchmark
  * ============================================================
  */
@@ -1105,7 +1306,7 @@ int scheduler_benchmark_run(void)
 
     /*
      * --------------------------------------------------------
-     * Runqueue
+     * Runqueue selection
      * --------------------------------------------------------
      */
 
@@ -1121,9 +1322,50 @@ int scheduler_benchmark_run(void)
 
     /*
      * --------------------------------------------------------
+     * Runqueue stress (capacity, wrap-around, integrity)
+     * --------------------------------------------------------
+     */
+
+    if (benchmark_runqueue_stress_test() != 0)
+    {
+        serial_write_string(
+            "[BENCH] Runqueue stress test FAILED\n"
+        );
+
+        return -1;
+    }
+
+
+    /*
+     * --------------------------------------------------------
+     * Scheduler progress simulation under contention
+     * --------------------------------------------------------
+     */
+
+    if (benchmark_scheduler_progress_test() != 0)
+    {
+        serial_write_string(
+            "[BENCH] Scheduler progress simulation test FAILED\n"
+        );
+
+        return -1;
+    }
+
+
+    /*
+     * --------------------------------------------------------
+     * Latency status reporting
+     * --------------------------------------------------------
+     */
+
+    benchmark_latency_report();
+
+
+    /*
+     * --------------------------------------------------------
      * Complete
      * --------------------------------------------------------
- */
+     */
 
     serial_write_string(
         "[BENCH] ALL TESTS OK\n"
