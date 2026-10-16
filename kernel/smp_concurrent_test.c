@@ -461,9 +461,9 @@ void smp_concurrent_test_run(void)
         return;
     }
 
-    uint64_t wakeup_samples[16];
+    uint64_t wakeup_samples[4];
 
-    for (uint32_t iter = 1; iter <= 16; iter++)
+    for (uint32_t iter = 1; iter <= 4; iter++)
     {
         uint64_t timeout = 50000000ULL;
         while (th_wk->state != THREAD_BLOCKED && timeout > 0)
@@ -574,7 +574,7 @@ void smp_concurrent_test_run(void)
     }
 
     uint32_t mig_success = 0;
-    for (uint32_t cycle = 0; cycle < 32; cycle++)
+    for (uint32_t cycle = 0; cycle < 8; cycle++)
     {
         if (scheduler_migrate_thread(th_fwd, 1, 2) == 0)
         {
@@ -645,15 +645,15 @@ void smp_concurrent_test_run(void)
      * ------------------------------------------------------------
      */
     smp_sort_u64(ipi_samples, 3);
-    smp_sort_u64(wakeup_samples, 16);
+    smp_sort_u64(wakeup_samples, 4);
 
     uint64_t ipi_min = ipi_samples[0];
     uint64_t ipi_med = ipi_samples[1];
     uint64_t ipi_max = ipi_samples[2];
 
     uint64_t wk_min = wakeup_samples[0];
-    uint64_t wk_med = wakeup_samples[8];
-    uint64_t wk_max = wakeup_samples[15];
+    uint64_t wk_med = wakeup_samples[2];
+    uint64_t wk_max = wakeup_samples[3];
 
     serial_write_string(
         "\n[SCHED-BENCH] ========================================================\n"

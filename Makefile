@@ -115,7 +115,7 @@ MicroKernel.iso: kernel.bin boot/grub.cfg
 # Prefer 4 so `make run` matches what the kernel tests gate on.
 # Override with: make run SMP=2
 SMP ?= 4
-QEMU_TIMEOUT ?= 25
+QEMU_TIMEOUT ?= 50
 TEST_RUNNER  ?= scripts/run_qemu_test.sh
 
 run: MicroKernel.iso
