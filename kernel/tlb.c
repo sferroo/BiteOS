@@ -277,10 +277,34 @@ void tlb_shootdown_page(
     );
 
     /*
-     * Re-count under exclusive ownership.
+     * Snapshot target CPUs under exclusive ownership.
      */
-    target_count =
-        tlb_count_targets(self);
+    uint64_t target_mask = 0;
+    target_count = 0;
+
+    for (i = 0; i < CPU_MAX; ++i)
+    {
+        cpu_t *cpu =
+            cpu_get(i);
+
+        if (cpu == 0)
+            continue;
+
+        if (!cpu->online)
+            continue;
+
+        if (!cpu->accepts_tlb_ipi)
+            continue;
+
+        if (self != 0 &&
+            cpu->id == self->id)
+        {
+            continue;
+        }
+
+        target_mask |= (1ULL << i);
+        target_count++;
+    }
 
     if (target_count == 0ULL)
     {
@@ -314,19 +338,15 @@ void tlb_shootdown_page(
 
     for (i = 0; i < CPU_MAX; ++i)
     {
+        if ((target_mask & (1ULL << i)) == 0ULL)
+        {
+            continue;
+        }
+
         cpu_t *cpu =
             cpu_get(i);
 
         if (cpu == 0)
-            continue;
-
-        if (!cpu->online)
-            continue;
-
-        if (!cpu->accepts_tlb_ipi)
-            continue;
-
-        if (cpu->id == self->id)
             continue;
 
         if (apic_send_ipi(
@@ -360,7 +380,7 @@ void tlb_shootdown_page(
         spinlock_pause();
         ++wait_spins;
 
-        if (wait_spins == 100000000ULL)
+        if (wait_spins == 2000000ULL)
         {
             serial_write_string(
                 "[TLB] shootdown ACK timeout\n"
