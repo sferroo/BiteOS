@@ -105,7 +105,7 @@ static void smp_barrier_worker_run(uint32_t cpu_id)
         }
         else
         {
-            uint64_t timeout = 200000000ULL;
+            uint64_t timeout = 50000000ULL;
             while (barrier_generation <= round && timeout > 0)
             {
                 __asm__ __volatile__("pause");
@@ -150,6 +150,18 @@ static void smp_wakeup_target_entry(void)
 {
     while (!wakeup_done)
     {
+        /* Wait until controller starts this round */
+        while (wakeup_ack == wakeup_round && !wakeup_done)
+        {
+            __asm__ __volatile__("pause");
+        }
+
+        if (wakeup_done)
+        {
+            break;
+        }
+
+        /* Block self: removed from runqueue, descheduled to idle/hlt */
         scheduler_block_current();
 
         cpu_t *cpu = cpu_current();
@@ -162,12 +174,6 @@ static void smp_wakeup_target_entry(void)
         wakeup_t1 = smp_test_rdtsc();
         wakeup_ack = wakeup_round;
         atomic_wmb();
-
-        /* Wait until controller advances to next round or finishes */
-        while (wakeup_ack == wakeup_round && !wakeup_done)
-        {
-            __asm__ __volatile__("pause");
-        }
     }
 
     scheduler_block_current();
@@ -387,7 +393,7 @@ void smp_concurrent_test_run(void)
         }
         else
         {
-            uint64_t timeout = 200000000ULL;
+            uint64_t timeout = 50000000ULL;
             while (barrier_generation <= round && timeout > 0)
             {
                 __asm__ __volatile__("pause");
@@ -465,6 +471,11 @@ void smp_concurrent_test_run(void)
 
     for (uint32_t iter = 1; iter <= 4; iter++)
     {
+        /* 1. Advance wakeup_round so target initiates round iter */
+        wakeup_round = iter;
+        atomic_wmb();
+
+        /* 2. Wait until target on CPU 2 blocks itself */
         uint64_t timeout = 50000000ULL;
         while (th_wk->state != THREAD_BLOCKED && timeout > 0)
         {
@@ -478,14 +489,13 @@ void smp_concurrent_test_run(void)
             return;
         }
 
-        /* Short delay to ensure CPU 2 enters idle (hlt) loop */
+        /* 3. Short delay to ensure CPU 2 enters idle (hlt) loop */
         for (volatile int d = 0; d < 30000; d++)
         {
             __asm__ __volatile__("pause");
         }
 
-        wakeup_round = iter;
-        atomic_wmb();
+        /* 4. Measure remote wakeup latency and trigger reschedule IPI */
         wakeup_t0 = smp_test_rdtsc();
 
         if (scheduler_wake_thread_cpu(th_wk, 2) != 0)
@@ -494,6 +504,7 @@ void smp_concurrent_test_run(void)
             return;
         }
 
+        /* 5. Wait for target to acknowledge wakeup */
         timeout = 50000000ULL;
         while (wakeup_ack != iter && timeout > 0)
         {
@@ -511,6 +522,7 @@ void smp_concurrent_test_run(void)
     }
 
     wakeup_done = 1;
+    wakeup_round = 999;
     atomic_wmb();
 
     /* Ensure target thread blocks after test completion */
