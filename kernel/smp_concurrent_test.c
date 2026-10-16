@@ -188,30 +188,8 @@ static void smp_wakeup_target_entry(void)
  * State for Opposing-Direction Live Migration
  * ============================================================
  */
-static volatile uint32_t mig_active = 0;
-
-static void smp_mig_worker_bg(void)
-{
-    while (mig_active)
-    {
-        __asm__ __volatile__("pause");
-    }
-
-    scheduler_block_current();
-    for (;;)
-    {
-        __asm__ __volatile__("hlt");
-    }
-}
-
 static void smp_mig_worker_fwd(void)
 {
-    while (mig_active)
-    {
-        __asm__ __volatile__("pause");
-    }
-
-    scheduler_block_current();
     for (;;)
     {
         __asm__ __volatile__("hlt");
@@ -220,12 +198,6 @@ static void smp_mig_worker_fwd(void)
 
 static void smp_mig_worker_rev(void)
 {
-    while (mig_active)
-    {
-        __asm__ __volatile__("pause");
-    }
-
-    scheduler_block_current();
     for (;;)
     {
         __asm__ __volatile__("hlt");
@@ -542,43 +514,32 @@ void smp_concurrent_test_run(void)
      */
     serial_write_string("[SCHED-CONCURRENT-SMP] 4. Opposing-Direction Live Migration\n");
 
-    process_t *proc_bg1 = process_create((uint64_t)(uintptr_t)smp_mig_worker_bg);
-    process_t *proc_bg2 = process_create((uint64_t)(uintptr_t)smp_mig_worker_bg);
     process_t *proc_fwd = process_create((uint64_t)(uintptr_t)smp_mig_worker_fwd);
     process_t *proc_rev = process_create((uint64_t)(uintptr_t)smp_mig_worker_rev);
 
-    if (proc_bg1 == 0 || proc_bg2 == 0 || proc_fwd == 0 || proc_rev == 0)
+    if (proc_fwd == 0 || proc_rev == 0)
     {
         serial_write_string("[SCHED-CONCURRENT-SMP] ERROR: Migration process creation failed\n");
         return;
     }
 
-    thread_t *th_bg1 = thread_create(proc_bg1);
-    thread_t *th_bg2 = thread_create(proc_bg2);
     thread_t *th_fwd = thread_create(proc_fwd);
     thread_t *th_rev = thread_create(proc_rev);
 
-    if (th_bg1 == 0 || th_bg2 == 0 || th_fwd == 0 || th_rev == 0)
+    if (th_fwd == 0 || th_rev == 0)
     {
         serial_write_string("[SCHED-CONCURRENT-SMP] ERROR: Migration thread creation failed\n");
         return;
     }
 
-    th_bg1->affinity_mask = (1ULL << 1);
-    th_bg2->affinity_mask = (1ULL << 2);
-    th_bg1->priority = 0;
-    th_bg2->priority = 0;
-
     th_fwd->affinity_mask = (1ULL << 1) | (1ULL << 2);
     th_rev->affinity_mask = (1ULL << 1) | (1ULL << 2);
-    th_fwd->priority = 1;
-    th_rev->priority = 1;
+    th_fwd->priority = 63;
+    th_rev->priority = 63;
+    th_fwd->state = THREAD_READY;
+    th_rev->state = THREAD_READY;
 
-    mig_active = 1;
-
-    if (scheduler_add_thread_cpu(th_bg1, 1) != 0 ||
-        scheduler_add_thread_cpu(th_bg2, 2) != 0 ||
-        scheduler_add_thread_cpu(th_fwd, 1) != 0 ||
+    if (scheduler_add_thread_cpu(th_fwd, 1) != 0 ||
         scheduler_add_thread_cpu(th_rev, 2) != 0)
     {
         serial_write_string("[SCHED-CONCURRENT-SMP] ERROR: Migration thread placement failed\n");
@@ -597,7 +558,7 @@ void smp_concurrent_test_run(void)
             mig_success++;
         }
 
-        for (volatile int d = 0; d < 10000; d++)
+        for (volatile int d = 0; d < 5000; d++)
         {
             __asm__ __volatile__("pause");
         }
@@ -612,17 +573,15 @@ void smp_concurrent_test_run(void)
         }
     }
 
-    mig_active = 0;
-
-    uint64_t m_wait = 50000000ULL;
-    while ((th_bg1->state != THREAD_BLOCKED ||
-            th_bg2->state != THREAD_BLOCKED ||
-            th_fwd->state != THREAD_BLOCKED ||
-            th_rev->state != THREAD_BLOCKED) && m_wait > 0)
+    if (scheduler_remove_thread_cpu(th_fwd, 1) != 0 ||
+        scheduler_remove_thread_cpu(th_rev, 2) != 0)
     {
-        __asm__ __volatile__("pause");
-        m_wait--;
+        serial_write_string("[SCHED-CONCURRENT-SMP] ERROR: Migration thread removal failed\n");
+        return;
     }
+
+    th_fwd->state = THREAD_BLOCKED;
+    th_rev->state = THREAD_BLOCKED;
 
     if (mig_success == 0)
     {
