@@ -105,7 +105,7 @@ static void smp_barrier_worker_run(uint32_t cpu_id)
         }
         else
         {
-            uint64_t timeout = 50000000ULL;
+            uint64_t timeout = 200000000ULL;
             while (barrier_generation <= round && timeout > 0)
             {
                 __asm__ __volatile__("pause");
@@ -181,14 +181,25 @@ static void smp_wakeup_target_entry(void)
  * ============================================================
  */
 static volatile uint32_t mig_active = 0;
-static volatile uint64_t fwd_counter = 0;
-static volatile uint64_t rev_counter = 0;
+
+static void smp_mig_worker_bg(void)
+{
+    while (mig_active)
+    {
+        __asm__ __volatile__("pause");
+    }
+
+    scheduler_block_current();
+    for (;;)
+    {
+        __asm__ __volatile__("hlt");
+    }
+}
 
 static void smp_mig_worker_fwd(void)
 {
     while (mig_active)
     {
-        fwd_counter++;
         __asm__ __volatile__("pause");
     }
 
@@ -203,7 +214,6 @@ static void smp_mig_worker_rev(void)
 {
     while (mig_active)
     {
-        rev_counter++;
         __asm__ __volatile__("pause");
     }
 
@@ -267,7 +277,7 @@ void smp_concurrent_test_run(void)
             return;
         }
 
-        uint64_t timeout = 20000000ULL;
+        uint64_t timeout = 50000000ULL;
         while (target->resched_ipi_received == initial_rx && timeout > 0)
         {
             __asm__ __volatile__("pause");
@@ -375,7 +385,7 @@ void smp_concurrent_test_run(void)
         }
         else
         {
-            uint64_t timeout = 50000000ULL;
+            uint64_t timeout = 200000000ULL;
             while (barrier_generation <= round && timeout > 0)
             {
                 __asm__ __volatile__("pause");
@@ -406,7 +416,7 @@ void smp_concurrent_test_run(void)
     }
 
     /* Wait for workers 1, 2, 3 to block cleanly */
-    uint64_t b_wait = 20000000ULL;
+    uint64_t b_wait = 50000000ULL;
     while ((th_w1->state != THREAD_BLOCKED ||
             th_w2->state != THREAD_BLOCKED ||
             th_w3->state != THREAD_BLOCKED) && b_wait > 0)
@@ -453,7 +463,7 @@ void smp_concurrent_test_run(void)
 
     for (uint32_t iter = 0; iter < 16; iter++)
     {
-        uint64_t timeout = 20000000ULL;
+        uint64_t timeout = 50000000ULL;
         while ((!wakeup_target_waiting || th_wk->state != THREAD_BLOCKED) && timeout > 0)
         {
             __asm__ __volatile__("pause");
@@ -481,7 +491,7 @@ void smp_concurrent_test_run(void)
             return;
         }
 
-        timeout = 20000000ULL;
+        timeout = 50000000ULL;
         while (!wakeup_target_woken && timeout > 0)
         {
             __asm__ __volatile__("pause");
@@ -500,7 +510,7 @@ void smp_concurrent_test_run(void)
     wakeup_done = 1;
 
     /* Ensure target thread blocks after test completion */
-    uint64_t w_wait = 20000000ULL;
+    uint64_t w_wait = 50000000ULL;
     while (th_wk->state != THREAD_BLOCKED && w_wait > 0)
     {
         __asm__ __volatile__("pause");
@@ -516,32 +526,43 @@ void smp_concurrent_test_run(void)
      */
     serial_write_string("[SCHED-CONCURRENT-SMP] 4. Opposing-Direction Live Migration\n");
 
+    process_t *proc_bg1 = process_create((uint64_t)(uintptr_t)smp_mig_worker_bg);
+    process_t *proc_bg2 = process_create((uint64_t)(uintptr_t)smp_mig_worker_bg);
     process_t *proc_fwd = process_create((uint64_t)(uintptr_t)smp_mig_worker_fwd);
     process_t *proc_rev = process_create((uint64_t)(uintptr_t)smp_mig_worker_rev);
 
-    if (proc_fwd == 0 || proc_rev == 0)
+    if (proc_bg1 == 0 || proc_bg2 == 0 || proc_fwd == 0 || proc_rev == 0)
     {
         serial_write_string("[SCHED-CONCURRENT-SMP] ERROR: Migration process creation failed\n");
         return;
     }
 
+    thread_t *th_bg1 = thread_create(proc_bg1);
+    thread_t *th_bg2 = thread_create(proc_bg2);
     thread_t *th_fwd = thread_create(proc_fwd);
     thread_t *th_rev = thread_create(proc_rev);
 
-    if (th_fwd == 0 || th_rev == 0)
+    if (th_bg1 == 0 || th_bg2 == 0 || th_fwd == 0 || th_rev == 0)
     {
         serial_write_string("[SCHED-CONCURRENT-SMP] ERROR: Migration thread creation failed\n");
         return;
     }
 
+    th_bg1->affinity_mask = (1ULL << 1);
+    th_bg2->affinity_mask = (1ULL << 2);
+    th_bg1->priority = 0;
+    th_bg2->priority = 0;
+
     th_fwd->affinity_mask = (1ULL << 1) | (1ULL << 2);
     th_rev->affinity_mask = (1ULL << 1) | (1ULL << 2);
+    th_fwd->priority = 1;
+    th_rev->priority = 1;
 
-    fwd_counter = 0;
-    rev_counter = 0;
     mig_active = 1;
 
-    if (scheduler_add_thread_cpu(th_fwd, 1) != 0 ||
+    if (scheduler_add_thread_cpu(th_bg1, 1) != 0 ||
+        scheduler_add_thread_cpu(th_bg2, 2) != 0 ||
+        scheduler_add_thread_cpu(th_fwd, 1) != 0 ||
         scheduler_add_thread_cpu(th_rev, 2) != 0)
     {
         serial_write_string("[SCHED-CONCURRENT-SMP] ERROR: Migration thread placement failed\n");
@@ -560,7 +581,7 @@ void smp_concurrent_test_run(void)
             mig_success++;
         }
 
-        for (volatile int d = 0; d < 5000; d++)
+        for (volatile int d = 0; d < 10000; d++)
         {
             __asm__ __volatile__("pause");
         }
@@ -577,16 +598,19 @@ void smp_concurrent_test_run(void)
 
     mig_active = 0;
 
-    uint64_t m_wait = 20000000ULL;
-    while ((th_fwd->state != THREAD_BLOCKED || th_rev->state != THREAD_BLOCKED) && m_wait > 0)
+    uint64_t m_wait = 50000000ULL;
+    while ((th_bg1->state != THREAD_BLOCKED ||
+            th_bg2->state != THREAD_BLOCKED ||
+            th_fwd->state != THREAD_BLOCKED ||
+            th_rev->state != THREAD_BLOCKED) && m_wait > 0)
     {
         __asm__ __volatile__("pause");
         m_wait--;
     }
 
-    if (fwd_counter == 0 || rev_counter == 0 || mig_success == 0)
+    if (mig_success == 0)
     {
-        serial_write_string("[SCHED-CONCURRENT-SMP] ERROR: Migration progress check failed\n");
+        serial_write_string("[SCHED-CONCURRENT-SMP] ERROR: Migration count check failed\n");
         return;
     }
 

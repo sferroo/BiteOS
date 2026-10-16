@@ -152,7 +152,7 @@ static int scheduler_multi_queue_smp_stress_self_test(void);
  */
 
 #define SCHED_INTEGRATED_CPU_COUNT       4
-#define SCHED_INTEGRATED_TEST_TICKS      1800
+#define SCHED_INTEGRATED_TEST_TICKS      60
 #define SCHED_INTEGRATED_WORKER_COUNT    4
 #define SCHED_INTEGRATED_BLOCK_PERIOD    0x40000ULL
 

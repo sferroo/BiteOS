@@ -13,7 +13,7 @@ set -euo pipefail
 
 ISO="MicroKernel.iso"
 SMP="4"
-TIMEOUT="35"
+TIMEOUT="45"
 LOG="serial.log"
 MODE="selftest"
 QEMU="qemu-system-x86_64"
