@@ -142,18 +142,14 @@ static void smp_barrier_worker3(void) { smp_barrier_worker_run(3); }
  */
 static volatile uint64_t wakeup_t0 = 0;
 static volatile uint64_t wakeup_t1 = 0;
-static volatile uint32_t wakeup_target_waiting = 0;
-static volatile uint32_t wakeup_target_woken = 0;
+static volatile uint32_t wakeup_round = 0;
+static volatile uint32_t wakeup_ack = 0;
 static volatile uint32_t wakeup_done = 0;
 
 static void smp_wakeup_target_entry(void)
 {
     while (!wakeup_done)
     {
-        wakeup_target_woken = 0;
-        wakeup_target_waiting = 1;
-        atomic_wmb();
-
         scheduler_block_current();
 
         cpu_t *cpu = cpu_current();
@@ -164,8 +160,14 @@ static void smp_wakeup_target_entry(void)
         }
 
         wakeup_t1 = smp_test_rdtsc();
-        wakeup_target_woken = 1;
+        wakeup_ack = wakeup_round;
         atomic_wmb();
+
+        /* Wait until controller advances to next round or finishes */
+        while (wakeup_ack == wakeup_round && !wakeup_done)
+        {
+            __asm__ __volatile__("pause");
+        }
     }
 
     scheduler_block_current();
@@ -450,8 +452,8 @@ void smp_concurrent_test_run(void)
 
     th_wk->affinity_mask = (1ULL << 2);
     wakeup_done = 0;
-    wakeup_target_waiting = 0;
-    wakeup_target_woken = 0;
+    wakeup_round = 0;
+    wakeup_ack = 0;
 
     if (scheduler_add_thread_cpu(th_wk, 2) != 0)
     {
@@ -461,10 +463,10 @@ void smp_concurrent_test_run(void)
 
     uint64_t wakeup_samples[16];
 
-    for (uint32_t iter = 0; iter < 16; iter++)
+    for (uint32_t iter = 1; iter <= 16; iter++)
     {
         uint64_t timeout = 50000000ULL;
-        while ((!wakeup_target_waiting || th_wk->state != THREAD_BLOCKED) && timeout > 0)
+        while (th_wk->state != THREAD_BLOCKED && timeout > 0)
         {
             __asm__ __volatile__("pause");
             timeout--;
@@ -482,7 +484,8 @@ void smp_concurrent_test_run(void)
             __asm__ __volatile__("pause");
         }
 
-        wakeup_target_waiting = 0;
+        wakeup_round = iter;
+        atomic_wmb();
         wakeup_t0 = smp_test_rdtsc();
 
         if (scheduler_wake_thread_cpu(th_wk, 2) != 0)
@@ -492,7 +495,7 @@ void smp_concurrent_test_run(void)
         }
 
         timeout = 50000000ULL;
-        while (!wakeup_target_woken && timeout > 0)
+        while (wakeup_ack != iter && timeout > 0)
         {
             __asm__ __volatile__("pause");
             timeout--;
@@ -504,10 +507,11 @@ void smp_concurrent_test_run(void)
             return;
         }
 
-        wakeup_samples[iter] = (wakeup_t1 > wakeup_t0) ? (wakeup_t1 - wakeup_t0) : 0;
+        wakeup_samples[iter - 1] = (wakeup_t1 > wakeup_t0) ? (wakeup_t1 - wakeup_t0) : 0;
     }
 
     wakeup_done = 1;
+    atomic_wmb();
 
     /* Ensure target thread blocks after test completion */
     uint64_t w_wait = 50000000ULL;
