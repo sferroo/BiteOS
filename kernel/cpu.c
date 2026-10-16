@@ -166,6 +166,9 @@ void cpu_init(void)
         cpus[i].lapic_timer_test_mode = 0;
 
         cpus[i].accepts_tlb_ipi = 0;
+        cpus[i].need_resched = 0;
+        cpus[i].resched_ipi_sent = 0;
+        cpus[i].resched_ipi_received = 0;
     }
 
 
@@ -438,6 +441,9 @@ int cpu_register(
     cpus[id].lapic_timer_test_mode = 0;
 
     cpus[id].accepts_tlb_ipi = 0;
+    cpus[id].need_resched = 0;
+    cpus[id].resched_ipi_sent = 0;
+    cpus[id].resched_ipi_received = 0;
 
 
     ++registered_cpu_count;

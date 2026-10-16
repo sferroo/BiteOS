@@ -13,7 +13,7 @@ set -euo pipefail
 
 ISO="MicroKernel.iso"
 SMP="4"
-TIMEOUT="25"
+TIMEOUT="35"
 LOG="serial.log"
 MODE="selftest"
 QEMU="qemu-system-x86_64"
@@ -189,7 +189,8 @@ while [[ "$STATUS" == "RUNNING" ]]; do
             if grep -Fq "[SMP] scheduler ready -> CPU1 may start" "$LOG" 2>/dev/null && \
                grep -Fq "[BENCH] ALL TESTS OK" "$LOG" 2>/dev/null && \
                grep -Fq "[IPC-RENDEZVOUS] RESULT -> IPC REAL RENDEZVOUS OK" "$LOG" 2>/dev/null && \
-               grep -Fq "[IPC-RENDEZVOUS] RESULT -> IPC PARTNER EXIT OK" "$LOG" 2>/dev/null; then
+               grep -Fq "[IPC-RENDEZVOUS] RESULT -> IPC PARTNER EXIT OK" "$LOG" 2>/dev/null && \
+               grep -Fq "[SCHED-CONCURRENT-SMP] RESULT -> ALL CONCURRENT TESTS OK" "$LOG" 2>/dev/null; then
                 STATUS="PASSED"
                 break
             fi

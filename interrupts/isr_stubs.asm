@@ -144,6 +144,19 @@ tlb_shootdown_irq:
 
 
 ; ============================================================
+; Reschedule IPI
+; Vector 50 / 0x32
+; ============================================================
+
+global reschedule_irq
+
+reschedule_irq:
+    push qword 0
+    push qword 50
+    jmp reschedule_common_stub
+
+
+; ============================================================
 ; External functions
 ; ============================================================
 
@@ -152,6 +165,8 @@ extern irq_handler
 extern lapic_timer_handler
 extern tlb_shootdown_interrupt
 extern scheduler_tick
+extern reschedule_irq_handler
+extern scheduler_reschedule_eval
 extern context_switch_from_irq
 
 
@@ -360,6 +375,47 @@ tlb_shootdown_common_stub:
     and rsp, -16
     call tlb_shootdown_interrupt
 
+    mov rsp, r12
+    POPALL
+    add rsp, 16
+    iretq
+
+
+; ============================================================
+; Reschedule IPI dispatcher
+; ============================================================
+
+reschedule_common_stub:
+    PUSHALL
+    cld
+
+    ; RDI = cpu_context_t
+    mov rdi, rsp
+
+    ; Preserve original frame
+    mov r12, rsp
+
+    ; Align stack for SysV AMD64
+    and rsp, -16
+
+    ; EOI to local APIC and record IPI reception
+    call reschedule_irq_handler
+
+    ; Restore original frame before evaluating switch
+    mov rsp, r12
+    mov rdi, r12
+
+    ; Check if context switch is needed
+    call scheduler_reschedule_eval
+
+    test rax, rax
+    jz .resched_resume_current
+
+    ; RAX = replacement cpu_context_t, RDX = target CR3
+    mov rdi, rax
+    jmp context_switch_from_irq
+
+.resched_resume_current:
     mov rsp, r12
     POPALL
     add rsp, 16

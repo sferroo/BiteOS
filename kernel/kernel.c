@@ -51,6 +51,7 @@
 #include "apic.h"
 
 #include "smp.h"
+#include "smp_concurrent_test.h"
 #include "biteos_config.h"
 #include "tlbseed.h"
 
@@ -2354,6 +2355,7 @@ static void scheduler_integrated_controller_run(void)
         serial_write_string(
             "[BITEOS-INTEGRATED] RESULT -> OK\n"
         );
+        smp_concurrent_test_run();
     }
 
     /* Controller no longer participates after the test. */

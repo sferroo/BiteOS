@@ -68,6 +68,13 @@ typedef struct
      */
     uint8_t accepts_tlb_ipi;
 
+    /*
+     * Remote reschedule notification flag and IPI counters.
+     */
+    volatile uint32_t need_resched;
+    uint64_t resched_ipi_sent;
+    uint64_t resched_ipi_received;
+
 } cpu_t;
 
 

@@ -15,6 +15,12 @@
  */
 #define IDT_VECTOR_TLB_SHOOTDOWN 49U
 
+/*
+ * Inter-CPU Reschedule (LAPIC Fixed IPI).
+ * Vector 50 triggers remote rescheduling without reusing TLB shootdown vector 49.
+ */
+#define IDT_VECTOR_RESCHEDULE 50U
+
 
 /*
  * Initialize BSP IDT.

@@ -131,6 +131,8 @@ extern void lapic_timer_irq();
 
 extern void tlb_shootdown_irq(void);
 
+extern void reschedule_irq(void);
+
 /*
  * Syscall handler (Vector 0x80)
  */
@@ -359,6 +361,22 @@ int idt_init_cpu(
         idt,
         IDT_VECTOR_TLB_SHOOTDOWN,
         (uint64_t)tlb_shootdown_irq,
+        KERNEL_CODE_SELECTOR,
+        0,
+        GATE_PRESENT_INT64
+    );
+
+
+    /*
+     * ========================================================
+     * Reschedule IPI (vector 50)
+     * ========================================================
+     */
+
+    idt_set_gate(
+        idt,
+        IDT_VECTOR_RESCHEDULE,
+        (uint64_t)reschedule_irq,
         KERNEL_CODE_SELECTOR,
         0,
         GATE_PRESENT_INT64

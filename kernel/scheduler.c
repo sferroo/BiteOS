@@ -10,6 +10,9 @@
 #include "spinlock.h"
 #include "smp.h"
 #include "kstack.h"
+#include "idt.h"
+#include "apic.h"
+#include "atomic.h"
 
 extern volatile uint8_t scheduler_integrated_started;
 
@@ -558,6 +561,11 @@ int scheduler_add_thread_cpu(
         flags
     );
 
+    if (result == 0)
+    {
+        scheduler_notify_reschedule(cpu, thread);
+    }
+
     return result;
 }
 
@@ -812,6 +820,8 @@ int scheduler_migrate_thread(
         first_flags
     );
 
+    scheduler_notify_reschedule(to_cpu, thread);
+
     return 0;
 }
 
@@ -903,8 +913,9 @@ thread_t *scheduler_next(void)
  * ============================================================
  */
 
-scheduler_switch_t scheduler_tick(
-    cpu_context_t *current_frame
+static scheduler_switch_t scheduler_evaluate_switch(
+    cpu_context_t *current_frame,
+    int is_timer_tick
 )
 {
     scheduler_switch_t no_switch =
@@ -917,20 +928,6 @@ scheduler_switch_t scheduler_tick(
      * ========================================================
      * Scheduler startup gate
      * ========================================================
-     *
-     * The BSP still needs to complete its own boot sequence
-     * (LAPIC timer self-test, thread creation, affinity setup)
-     * before ANY CPU is allowed to act on a LAPIC timer IRQ as
-     * a scheduling event.
-     *
-     * Without this guard, a LAPIC timer IRQ arriving during
-     * kernel_main()'s own self-test can trigger a real context
-     * switch away from kernel_main() itself, which is not a
-     * schedulable thread and therefore never resumes.
-     *
-     * kernel_main() calls smp_scheduler_set_ready() only after
-     * scheduler test threads exist and both LAPIC timers are
-     * running in their final, periodic configuration.
      */
 
     if (!smp_scheduler_is_ready())
@@ -950,103 +947,88 @@ scheduler_switch_t scheduler_tick(
     if (cpu == 0)
     {
         scheduler_panic(
-            "scheduler_tick without current CPU"
+            "scheduler switch evaluate without current CPU"
         );
     }
 
-    /**
-     * ========================================================
-     * Telemetry
-     * ========================================================
-     */
+    if (is_timer_tick)
+    {
+        /**
+         * ====================================================
+         * Telemetry & Accounting
+         * ====================================================
+         */
 
-    cpu->scheduler_ticks++;
+        cpu->scheduler_ticks++;
 
-    /**
-     * ========================================================
-     * Current thread
-     * ========================================================
-     */
+        thread_t *running_thread =
+            cpu->current;
+
+        if (running_thread != 0 &&
+            running_thread == cpu->idle)
+        {
+            cpu->idle_ticks++;
+        }
+        else if (running_thread != 0)
+        {
+            cpu->busy_ticks++;
+        }
+
+        if (running_thread != 0)
+        {
+            scheduler_verify_current_cr3(
+                running_thread
+            );
+        }
+
+        if (cpu->scheduler_ticks <= 5 || (cpu->scheduler_ticks % 200) == 0)
+        {
+            serial_write_string(
+                "\n[SCHED] tick="
+            );
+            scheduler_debug_u64(
+                cpu->scheduler_ticks
+            );
+
+            serial_write_string(
+                " CPU="
+            );
+            scheduler_debug_u64(
+                cpu->id
+            );
+
+            serial_write_string(
+                "\n"
+            );
+
+            scheduler_debug_thread(
+                "[SCHED] current: ",
+                running_thread
+            );
+
+            serial_write_string(
+                "\n"
+            );
+        }
+    }
+    else
+    {
+        /* Clear pending reschedule notification flag */
+        cpu->need_resched = 0;
+
+        thread_t *running_thread =
+            cpu->current;
+
+        if (running_thread != 0)
+        {
+            scheduler_verify_current_cr3(
+                running_thread
+            );
+        }
+    }
 
     thread_t *running_thread =
         cpu->current;
-
-    /**
-     * ========================================================
-     * CPU utilization accounting
-     * ========================================================
-     *
-     * Every scheduler tick represents one scheduler interval.
-     *
-     * Idle thread:
-     *
-     *     idle_ticks++
-     *
-     * Normal thread:
-     *
-     *     busy_ticks++
-     *
-     * This gives us real data for future CPU LOAD.
-     */
-
-    if (running_thread != 0 &&
-        running_thread == cpu->idle)
-    {
-        cpu->idle_ticks++;
-    }
-    else if (running_thread != 0)
-    {
-        cpu->busy_ticks++;
-    }
-
-    /**
-     * ========================================================
-     * CR3 invariant
-     * ========================================================
-     */
-
-    if (running_thread != 0)
-    {
-        scheduler_verify_current_cr3(
-            running_thread
-        );
-    }
-
-    /**
-     * ========================================================
-     * Tick debug
-     * ========================================================
-     */
-
-    if (cpu->scheduler_ticks <= 5 || (cpu->scheduler_ticks % 200) == 0)
-    {
-        serial_write_string(
-            "\n[SCHED] tick="
-        );
-        scheduler_debug_u64(
-            cpu->scheduler_ticks
-        );
-
-        serial_write_string(
-            " CPU="
-        );
-        scheduler_debug_u64(
-            cpu->id
-        );
-
-        serial_write_string(
-            "\n"
-        );
-
-        scheduler_debug_thread(
-            "[SCHED] current: ",
-            running_thread
-        );
-
-        serial_write_string(
-            "\n"
-        );
-    }
 
     /**
      * ========================================================
@@ -1080,10 +1062,7 @@ scheduler_switch_t scheduler_tick(
             current_frame;
 
         /**
-         * Expired time slice.
-         *
-         * Idle is also temporarily marked READY here.
-         * It is NOT inserted into the runqueue.
+         * Expired time slice or preempted.
          */
 
         if (running_thread->state ==
@@ -1103,7 +1082,7 @@ scheduler_switch_t scheduler_tick(
     thread_t *next =
         scheduler_next();
 
-    if (cpu->scheduler_ticks <= 5 || (cpu->scheduler_ticks % 200) == 0)
+    if (is_timer_tick && (cpu->scheduler_ticks <= 5 || (cpu->scheduler_ticks % 200) == 0))
     {
         scheduler_debug_thread(
             "[SCHED] next: ",
@@ -1126,9 +1105,6 @@ scheduler_switch_t scheduler_tick(
         /**
          * If the current thread is a normal workload thread,
          * keep it running.
-         *
-         * This preserves the existing behavior when a single
-         * workload thread is the only runnable thread.
          */
 
         if (running_thread != 0 &&
@@ -1141,9 +1117,12 @@ scheduler_switch_t scheduler_tick(
 
             cpu->no_switches++;
 
-            serial_write_string(
-                "[SCHED] no READY thread -> keep current\n"
-            );
+            if (is_timer_tick)
+            {
+                serial_write_string(
+                    "[SCHED] no READY thread -> keep current\n"
+                );
+            }
 
             return no_switch;
         }
@@ -1152,11 +1131,6 @@ scheduler_switch_t scheduler_tick(
          * ====================================================
          * Idle fallback
          * ====================================================
-         *
-         * There is no normal runnable workload.
-         *
-         * CPU must therefore execute its dedicated idle
-         * thread.
          */
 
         if (cpu->idle != 0)
@@ -1164,7 +1138,7 @@ scheduler_switch_t scheduler_tick(
             next =
                 cpu->idle;
 
-            if (running_thread != cpu->idle && !scheduler_integrated_started)
+            if (running_thread != cpu->idle && !scheduler_integrated_started && is_timer_tick)
             {
                 serial_write_string(
                     "[SCHED] no runnable workload -> IDLE\n"
@@ -1173,16 +1147,14 @@ scheduler_switch_t scheduler_tick(
         }
         else
         {
-            /**
-             * Safety fallback for a scheduler that has been
-             * started without an idle thread.
-             */
-
             cpu->no_switches++;
 
-            serial_write_string(
-                "[SCHED] no runnable thread and no IDLE\n"
-            );
+            if (is_timer_tick)
+            {
+                serial_write_string(
+                    "[SCHED] no runnable thread and no IDLE\n"
+                );
+            }
 
             return no_switch;
         }
@@ -1201,7 +1173,7 @@ scheduler_switch_t scheduler_tick(
 
         cpu->no_switches++;
 
-        if (next != cpu->idle && !scheduler_integrated_started)
+        if (next != cpu->idle && !scheduler_integrated_started && is_timer_tick)
         {
             serial_write_string(
                 "[SCHED] same thread -> no switch\n"
@@ -1245,11 +1217,6 @@ scheduler_switch_t scheduler_tick(
      * ========================================================
      * Validate target affinity
      * ========================================================
-     *
-     * This is particularly important for the idle thread.
-     *
-     * For normal threads, affinity enforcement will become
-     * more complete in the next scheduler phase.
      */
 
     if (!thread_can_run_on_cpu(
@@ -1285,13 +1252,6 @@ scheduler_switch_t scheduler_tick(
         );
     }
 
-    /*
-     * N6 — refuse scheduling onto a non-ACTIVE (TEARDOWN/CORRUPT)
-     * space. context_switch.asm loads CR3 unconditionally, while
-     * address_space_set_current() only publishes ACTIVE spaces;
-     * without this gate the hardware CR3 load could outrun the
-     * set_current publish gate.
-     */
     if (next_space->state != ADDRESS_SPACE_STATE_ACTIVE)
     {
         scheduler_panic(
@@ -1303,11 +1263,6 @@ scheduler_switch_t scheduler_tick(
      * ========================================================
      * Logical process selection
      * ========================================================
-     *
-     * process_set_current() changes the logical process.
-     *
-     * The hardware CR3 switch is performed by the assembly
-     * context-switch path.
      */
 
     if (process_set_current(
@@ -1323,13 +1278,6 @@ scheduler_switch_t scheduler_tick(
      * ========================================================
      * Logical thread selection
      * ========================================================
-     *
-     * thread_set_current() updates:
-     *
-     *     - logical current thread
-     *     - TSS.RSP0
-     *
-     * CPU-local current is committed below.
      */
 
     if (thread_set_current(
@@ -1347,11 +1295,14 @@ scheduler_switch_t scheduler_tick(
      * ========================================================
      */
 
-    scheduler_debug_context_switch(
-        running_thread,
-        current_frame,
-        next
-    );
+    if (is_timer_tick)
+    {
+        scheduler_debug_context_switch(
+            running_thread,
+            current_frame,
+            next
+        );
+    }
 
     /**
      * ========================================================
@@ -1375,17 +1326,7 @@ scheduler_switch_t scheduler_tick(
     cpu->current->state =
         THREAD_RUNNING;
 
-    /*
-     * CR3 is loaded by context_switch.asm; keep this CPU's
-     * address_space_current() coherent with the hardware.
-     */
     address_space_set_current(next_space);
-
-    /**
-     * ========================================================
-     * Context-switch telemetry
-     * ========================================================
-     */
 
     cpu->context_switches++;
 
@@ -1395,7 +1336,7 @@ scheduler_switch_t scheduler_tick(
      * ========================================================
      */
 
-    if (cpu->scheduler_ticks <= 5 || (cpu->scheduler_ticks % 200) == 0)
+    if (is_timer_tick && (cpu->scheduler_ticks <= 5 || (cpu->scheduler_ticks % 200) == 0))
     {
         serial_write_string(
             "[SCHED] CPU="
@@ -1427,11 +1368,6 @@ scheduler_switch_t scheduler_tick(
      * ========================================================
      * Return switch descriptor
      * ========================================================
-     *
-     * SysV AMD64:
-     *
-     *     RAX = context
-     *     RDX = CR3
      */
 
     scheduler_switch_t result =
@@ -1440,7 +1376,7 @@ scheduler_switch_t scheduler_tick(
         .cr3 = target_cr3
     };
 
-    if (cpu != 0 && (cpu->scheduler_ticks <= 5 || (cpu->scheduler_ticks % 200) == 0))
+    if (is_timer_tick && cpu != 0 && (cpu->scheduler_ticks <= 5 || (cpu->scheduler_ticks % 200) == 0))
     {
         serial_write_string(
             "[SCHED] returning switch\n"
@@ -1448,6 +1384,106 @@ scheduler_switch_t scheduler_tick(
     }
 
     return result;
+}
+
+scheduler_switch_t scheduler_tick(
+    cpu_context_t *current_frame
+)
+{
+    return scheduler_evaluate_switch(current_frame, 1);
+}
+
+scheduler_switch_t scheduler_reschedule_eval(
+    cpu_context_t *current_frame
+)
+{
+    return scheduler_evaluate_switch(current_frame, 0);
+}
+
+void reschedule_irq_handler(void)
+{
+    apic_eoi();
+
+    cpu_t *cpu = cpu_current();
+    if (cpu != 0)
+    {
+        cpu->resched_ipi_received++;
+    }
+}
+
+int scheduler_send_reschedule_ipi(
+    uint32_t cpu_id
+)
+{
+    cpu_t *target = cpu_get((uint64_t)cpu_id);
+    if (target == 0 || !target->online)
+    {
+        return -1;
+    }
+
+    cpu_t *curr = cpu_current();
+    if (curr != 0)
+    {
+        curr->resched_ipi_sent++;
+    }
+
+    return apic_send_ipi(target->apic_id, (uint8_t)IDT_VECTOR_RESCHEDULE);
+}
+
+void scheduler_notify_reschedule(
+    void *target_cpu,
+    thread_t *woken_thread
+)
+{
+    if (target_cpu == 0)
+    {
+        return;
+    }
+
+    if (!smp_scheduler_is_ready())
+    {
+        return;
+    }
+
+    cpu_t *target = (cpu_t *)target_cpu;
+    cpu_t *curr = cpu_current();
+
+    if (curr != 0 && curr->id == target->id)
+    {
+        return;
+    }
+
+    if (!target->online)
+    {
+        return;
+    }
+
+    int should_resched = 0;
+    thread_t *target_curr = target->current;
+
+    if (target_curr == 0 || target_curr == target->idle || target_curr->is_idle)
+    {
+        should_resched = 1;
+    }
+    else if (woken_thread != 0 && woken_thread->priority <= target_curr->priority)
+    {
+        should_resched = 1;
+    }
+
+    if (!should_resched)
+    {
+        return;
+    }
+
+    if (atomic_exchange_u32((atomic_u32_t *)&target->need_resched, 1) == 0)
+    {
+        if (curr != 0)
+        {
+            curr->resched_ipi_sent++;
+        }
+
+        apic_send_ipi(target->apic_id, (uint8_t)IDT_VECTOR_RESCHEDULE);
+    }
 }
 
 
@@ -1800,6 +1836,8 @@ int scheduler_wake_thread_cpu(
         );
         return -1;
     }
+
+    scheduler_notify_reschedule(cpu, thread);
 
     if (!scheduler_integrated_started)
     {

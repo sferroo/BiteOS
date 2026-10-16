@@ -338,4 +338,26 @@ uint64_t scheduler_cpu_load_percent(void);
 void scheduler_reap_zombie(void);
 
 
+/**
+ * ============================================================
+ * Remote Reschedule IPI (Vector 50)
+ * ============================================================
+ */
+
+void reschedule_irq_handler(void);
+
+scheduler_switch_t scheduler_reschedule_eval(
+    cpu_context_t *current_frame
+);
+
+void scheduler_notify_reschedule(
+    void *target_cpu,
+    thread_t *woken_thread
+);
+
+int scheduler_send_reschedule_ipi(
+    uint32_t cpu_id
+);
+
 #endif
+
