@@ -187,7 +187,9 @@ while [[ "$STATUS" == "RUNNING" ]]; do
     if [[ -f "$LOG" ]]; then
         if [[ "$MODE" == "selftest" ]]; then
             if grep -Fq "[SMP] scheduler ready -> CPU1 may start" "$LOG" 2>/dev/null && \
-               grep -Fq "[BENCH] ALL TESTS OK" "$LOG" 2>/dev/null; then
+               grep -Fq "[BENCH] ALL TESTS OK" "$LOG" 2>/dev/null && \
+               grep -Fq "[IPC-RENDEZVOUS] RESULT -> IPC REAL RENDEZVOUS OK" "$LOG" 2>/dev/null && \
+               grep -Fq "[IPC-RENDEZVOUS] RESULT -> IPC PARTNER EXIT OK" "$LOG" 2>/dev/null; then
                 STATUS="PASSED"
                 break
             fi

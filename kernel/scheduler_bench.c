@@ -9,7 +9,20 @@
 
 /*
  * ============================================================
- * Configuration
+ * BiteOS Scheduler Benchmark Suite
+ * ============================================================
+ *
+ * NOTE ON MEASUREMENT ENVIRONMENT & LIMITATIONS:
+ * 1. All benchmarks run in a virtualized QEMU environment.
+ * 2. 10,000 continuous samples are recorded per benchmark into static
+ *    buffers and sorted to determine minimum, median, average, p95, p99,
+ *    and maximum latencies. All samples are preserved without trimming.
+ * 3. Extreme maximum values (e.g. ~5M cycles) occur when the host operating
+ *    system deschedules or preempts the QEMU vCPU thread during an RDTSC
+ *    measurement window.
+ * 4. These benchmarks measure internal algorithm scaling and queuing
+ *    overhead under emulation. They do NOT represent bare-metal performance
+ *    and must not be used to claim superiority over Linux, Windows, or macOS.
  * ============================================================
  */
 
@@ -442,7 +455,7 @@ static void benchmark_print_stats(
     );
 
     serial_write_string(
-        "\n"
+        " (tail spike under host/hypervisor preemption)\n"
     );
 }
 
@@ -1251,7 +1264,12 @@ int scheduler_benchmark_run(void)
     serial_write_string(
         "\n"
         "========================================\n"
-        "[BENCH] BiteOS Scheduler Benchmark\n"
+        "[BENCH] BiteOS Scheduler Benchmark (QEMU virtualized environment)\n"
+        "[BENCH] NOTE: Measurements reflect execution inside a virtual machine.\n"
+        "[BENCH] Host OS scheduling, hypervisor vCPU preemption, and VM exits\n"
+        "[BENCH] introduce latency spikes in maximum values. These numbers measure\n"
+        "[BENCH] algorithm behavior under QEMU and must not be used for comparison\n"
+        "[BENCH] against bare-metal OS baselines.\n"
         "========================================\n"
     );
 

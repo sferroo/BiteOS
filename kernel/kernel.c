@@ -128,7 +128,7 @@ static int scheduler_rr_activate(void);
 static int scheduler_affinity_self_test(void);
 static int scheduler_migration_self_test(void);
 static int scheduler_migration_stress_self_test(void);
-static int scheduler_concurrent_smp_stress_self_test(void);
+static int scheduler_multi_queue_smp_stress_self_test(void);
 
 
 /*
@@ -1494,19 +1494,19 @@ static int scheduler_migration_stress_self_test(void)
 }
 
 
-static int scheduler_concurrent_smp_stress_self_test(void)
+static int scheduler_multi_queue_smp_stress_self_test(void)
 {
     /*
      * ============================================================
-     * Concurrent SMP migration and cross-CPU wakeup stress test
+     * Multi-queue SMP migration and remote-queue wakeup stress test
      * ============================================================
      *
      * Validates:
-     *   1. Concurrent SMP migration of multiple threads in contending
-     *      directions (testing two-queue CPU-ID lock ordering under
-     *      simultaneous opposite-direction requests).
+     *   1. Opposing-direction multi-queue migration of multiple threads
+     *      (testing two-queue CPU-ID lock ordering under opposite-direction
+     *      transfers executed sequentially from the BSP).
      *   2. 1024 total migrations across 128 laps across CPU0..CPU3.
-     *   3. Cross-CPU wakeups under load (64 rounds across 4 cores).
+     *   3. Remote-queue wakeups under load (64 rounds across 4 cores).
      *   4. Invariant checks: thread states, queue counts, pointers,
      *      and complete clean-up with zero runqueue leakage.
      * ============================================================
@@ -1522,7 +1522,7 @@ static int scheduler_concurrent_smp_stress_self_test(void)
 
     /*
      * ------------------------------------------------------------
-     * Part A: Concurrent SMP Migration in Contending Directions
+     * Part A: Multi-Queue Migration in Opposing Directions
      * ------------------------------------------------------------
      */
     process_t *proc_fwd = process_create((uint64_t)(uintptr_t)scheduler_test_a);
@@ -1674,7 +1674,7 @@ static int scheduler_concurrent_smp_stress_self_test(void)
     }
 
     serial_write_string(
-        "[SCHED-SMP-STRESS] 1024 concurrent migrations -> OK\n"
+        "[SCHED-SMP-STRESS] 1024 opposing multi-queue migrations -> OK\n"
     );
 
     /* Clean up Part A threads (th_fwd on CPU0, th_rev on CPU3) */
@@ -1825,7 +1825,7 @@ static int scheduler_concurrent_smp_stress_self_test(void)
     }
 
     serial_write_string(
-        "[SCHED-SMP-STRESS] 256 cross-CPU wakeups -> OK\n"
+        "[SCHED-SMP-STRESS] 256 remote-queue wakeups -> OK\n"
     );
 
     /* Destroy Part B threads and processes */
@@ -1865,7 +1865,7 @@ static int scheduler_concurrent_smp_stress_self_test(void)
     }
 
     serial_write_string(
-        "[SCHED-SMP-STRESS] scheduler concurrent SMP stress -> OK\n"
+        "[SCHED-SMP-STRESS] scheduler multi-queue SMP stress -> OK\n"
     );
 
     return 0;
@@ -5303,12 +5303,12 @@ test_log_ok(
 );
 #endif
 
-biteos_selftest_check(scheduler_concurrent_smp_stress_self_test(), "SCHED-SMP-STRESS: self-test FAILED\n");
+biteos_selftest_check(scheduler_multi_queue_smp_stress_self_test(), "SCHED-SMP-STRESS: self-test FAILED\n");
 
 #if BITEOS_SELFTEST
 test_log_ok(
 
-    "Concurrent SMP migration and wakeups"
+    "Multi-queue SMP migration and remote wakeups"
 
 );
 #endif

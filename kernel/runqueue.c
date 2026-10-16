@@ -1,5 +1,6 @@
 #include <stdint.h>
 
+#include "biteos_config.h"
 #include "runqueue.h"
 #include "serial.h"
 
@@ -1558,9 +1559,13 @@ int runqueue_self_test(void)
     /*
      * --------------------------------------------------------
      * Runqueue stress test (capacity, wrap-around, integrity)
+     * Guarded behind BITEOS_SELFTEST=1 so production init
+     * retains essential lightweight checks without running
+     * expensive diagnostic stress suites.
      * --------------------------------------------------------
      */
 
+#if BITEOS_SELFTEST
     if (runqueue_stress_self_test() != 0)
     {
         serial_write_string(
@@ -1569,6 +1574,7 @@ int runqueue_self_test(void)
 
         return -1;
     }
+#endif
 
 
     /*
@@ -1602,6 +1608,7 @@ int runqueue_self_test(void)
  * ============================================================
  */
 
+#if BITEOS_SELFTEST
 int runqueue_stress_self_test(void)
 {
     serial_write_string(
@@ -1913,3 +1920,9 @@ int runqueue_stress_self_test(void)
 
     return 0;
 }
+#else
+int runqueue_stress_self_test(void)
+{
+    return 0;
+}
+#endif
