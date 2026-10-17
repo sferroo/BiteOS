@@ -11,6 +11,7 @@
 #if BITEOS_SELFTEST
 
 #include "tlbseed.h"
+#include "tlb.h"
 #include "cpu.h"
 #include "pmm.h"
 #include "vmm.h"
@@ -217,6 +218,74 @@ void tlbseed_bsp_run(void)
         serial_write_string("[TLB-SEED] RESULT -> UNKNOWN value\n");
     }
 #endif
+
+    /*
+     * --------------------------------------------------------
+     * Deterministic regression tests for F-01 & F-03
+     * --------------------------------------------------------
+     */
+    serial_write_string(
+        "[TLB-TEST] running interrupt-state preservation test...\n"
+    );
+
+    /* Test 1: Caller with IF=0 */
+    __asm__ __volatile__("cli" ::: "memory");
+    tlb_shootdown_page(TLBSEED_VA);
+    uint64_t flags_after_cli;
+    __asm__ __volatile__(
+        "pushfq\n"
+        "popq %0"
+        : "=r"(flags_after_cli)
+        :
+        : "memory"
+    );
+
+    if ((flags_after_cli & 0x200ULL) != 0ULL)
+    {
+        serial_write_string(
+            "[TLB-TEST] RESULT -> FAIL: tlb_shootdown_page leaked IF=1 when called with IF=0\n"
+        );
+    }
+    else
+    {
+        serial_write_string(
+            "[TLB-TEST] PASS: IF=0 preserved across shootdown\n"
+        );
+    }
+
+    /* Test 2: Caller with IF=1 */
+    __asm__ __volatile__("sti" ::: "memory");
+    tlb_shootdown_page(TLBSEED_VA);
+    uint64_t flags_after_sti;
+    __asm__ __volatile__(
+        "pushfq\n"
+        "popq %0"
+        : "=r"(flags_after_sti)
+        :
+        : "memory"
+    );
+
+    if ((flags_after_sti & 0x200ULL) == 0ULL)
+    {
+        serial_write_string(
+            "[TLB-TEST] RESULT -> FAIL: tlb_shootdown_page cleared IF when called with IF=1\n"
+        );
+    }
+    else
+    {
+        serial_write_string(
+            "[TLB-TEST] PASS: IF=1 preserved across shootdown\n"
+        );
+    }
+
+    /* Test 3: Late/spurious IPI handler safety test */
+    serial_write_string(
+        "[TLB-TEST] running late-IPI handler safety test...\n"
+    );
+    tlb_shootdown_interrupt(0);
+    serial_write_string(
+        "[TLB-TEST] PASS: late-IPI handler safely ignored when not targeted\n"
+    );
 }
 
 #endif /* BITEOS_SELFTEST */

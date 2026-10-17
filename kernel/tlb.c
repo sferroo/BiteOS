@@ -6,6 +6,7 @@
 #include "atomic.h"
 #include "cpu.h"
 #include "idt.h"
+#include "panic.h"
 #include "serial.h"
 #include "spinlock.h"
 #include "biteos_config.h"
@@ -23,9 +24,13 @@
  * (set after that CPU's STI). Fixed IPIs to CLI APs cannot
  * be ACKed and must not be sent.
  *
- * The busy flag is claimed with interrupts enabled so a CPU
- * waiting to start a shootdown can still service an inbound
- * Fixed IPI and ACK another CPU's request.
+ * The busy flag is claimed without altering the caller's IF.
+ * Contending CPUs (even with IF=0) service any active shootdown
+ * targeting them via tlb_shootdown_ack_self() to prevent deadlock.
+ *
+ * A monotonically increasing generation counter and atomic
+ * target bitmask prevent stale/delayed IPI attribution and
+ * counter underflow across successive shootdowns.
  *
  * The IPI handler never takes locks.
  *
@@ -41,10 +46,22 @@ static atomic_u64_t tlb_shootdown_busy =
 
 static volatile uint64_t tlb_shootdown_va = 0;
 
+static atomic_u64_t tlb_shootdown_generation =
+{
+    .value = 0ULL
+};
+
+static atomic_u64_t tlb_target_mask =
+{
+    .value = 0ULL
+};
+
 static atomic_u64_t tlb_shootdown_pending =
 {
     .value = 0ULL
 };
+
+static atomic_u64_t tlb_cpu_ack_generation[CPU_MAX];
 
 
 /*
@@ -147,6 +164,80 @@ static uint64_t tlb_count_targets(
 
 /*
  * ============================================================
+ * Contention self-service hook
+ * ============================================================
+ *
+ * Called while spinning on tlb_shootdown_busy to service any
+ * outstanding shootdown targeting this CPU. Breaks deadlock
+ * when caller has IF=0 and cannot take Fixed IPIs.
+ */
+
+static void tlb_shootdown_ack_self(
+    const cpu_t *self
+)
+{
+    if (self == 0 || self->id >= CPU_MAX)
+    {
+        return;
+    }
+
+    uint64_t cpu_bit = (1ULL << self->id);
+
+    if ((atomic_load_u64(&tlb_target_mask) & cpu_bit) == 0ULL)
+    {
+        return;
+    }
+
+    uint64_t gen = atomic_load_u64(&tlb_shootdown_generation);
+    if (atomic_load_u64(&tlb_cpu_ack_generation[self->id]) >= gen)
+    {
+        return;
+    }
+
+    /*
+     * Atomic claim: only the single execution context that
+     * transitions our bit from 1 -> 0 performs invalidation
+     * and decrements pending.
+     */
+    uint64_t prev =
+        atomic_fetch_and_u64(
+            &tlb_target_mask,
+            ~cpu_bit
+        );
+
+    if ((prev & cpu_bit) != 0ULL)
+    {
+        atomic_rmb();
+
+        uint64_t virtual_address =
+            tlb_shootdown_va;
+
+        tlb_invlpg_local(
+            virtual_address
+        );
+
+#if BITEOS_SELFTEST
+        if (self->id < 64ULL)
+        {
+            tlbseed_ipi_rx[self->id]++;
+        }
+#endif
+
+        atomic_store_u64(
+            &tlb_cpu_ack_generation[self->id],
+            gen
+        );
+
+        atomic_fetch_sub_u64(
+            &tlb_shootdown_pending,
+            1ULL
+        );
+    }
+}
+
+
+/*
+ * ============================================================
  * IPI handler
  * ============================================================
  */
@@ -157,30 +248,55 @@ void tlb_shootdown_interrupt(
 {
     (void)frame;
 
-#if BITEOS_SELFTEST
+    cpu_t *self = cpu_current();
+
+    if (self != 0 && self->id < CPU_MAX)
     {
-        cpu_t *self = cpu_current();
-        if (self != 0 && self->id < 64ULL)
+        uint64_t cpu_bit = (1ULL << self->id);
+        uint64_t gen = atomic_load_u64(&tlb_shootdown_generation);
+
+        if ((atomic_load_u64(&tlb_target_mask) & cpu_bit) != 0ULL &&
+            atomic_load_u64(&tlb_cpu_ack_generation[self->id]) < gen)
         {
-            tlbseed_ipi_rx[self->id]++;
-        }
-    }
+            uint64_t prev =
+                atomic_fetch_and_u64(
+                    &tlb_target_mask,
+                    ~cpu_bit
+                );
+
+            if ((prev & cpu_bit) != 0ULL)
+            {
+                atomic_rmb();
+
+                uint64_t virtual_address =
+                    tlb_shootdown_va;
+
+                tlb_invlpg_local(
+                    virtual_address
+                );
+
+#if BITEOS_SELFTEST
+                if (self->id < 64ULL)
+                {
+                    tlbseed_ipi_rx[self->id]++;
+                }
 #endif
 
-    uint64_t virtual_address =
-        tlb_shootdown_va;
+                atomic_store_u64(
+                    &tlb_cpu_ack_generation[self->id],
+                    gen
+                );
 
-    tlb_invlpg_local(
-        virtual_address
-    );
-
-    /*
-     * Publish ACK after INVLPG completes.
-     */
-    atomic_fetch_sub_u64(
-        &tlb_shootdown_pending,
-        1ULL
-    );
+                /*
+                 * Publish ACK after INVLPG completes.
+                 */
+                atomic_fetch_sub_u64(
+                    &tlb_shootdown_pending,
+                    1ULL
+                );
+            }
+        }
+    }
 
     apic_eoi();
 }
@@ -231,24 +347,22 @@ void tlb_shootdown_page(
 
     /*
      * --------------------------------------------------------
-     * Claim single-flight with IRQs enabled.
+     * Preserve caller's interrupt state across the entire
+     * operation (F-03).
      *
-     * Safe here: we only reach this path when remote CPUs
-     * already accept Fixed IPIs, which implies interrupt
-     * infrastructure is live.
+     * NEVER issue an unconditional "sti". If caller had IF=0,
+     * interrupts remain disabled.
      * --------------------------------------------------------
      */
-
     saved_rflags =
         tlb_read_rflags();
 
-    __asm__ __volatile__(
-        "sti"
-        :
-        :
-        : "memory"
-    );
-
+    /*
+     * Spin to claim single-flight shootdown busy lock.
+     * While spinning, service any inbound shootdown requested
+     * by the current lock holder so we do not deadlock if our
+     * interrupts are disabled (F-03).
+     */
     for (;;)
     {
         uint64_t previous =
@@ -263,11 +377,14 @@ void tlb_shootdown_page(
             break;
         }
 
+        tlb_shootdown_ack_self(self);
+
         spinlock_pause();
     }
 
     /*
-     * Exclusive owner: mask IRQs for send + ACK wait.
+     * Exclusive owner: mask IRQs for target snapshot, send,
+     * and ACK wait.
      */
     __asm__ __volatile__(
         "cli"
@@ -322,9 +439,21 @@ void tlb_shootdown_page(
 
     /*
      * --------------------------------------------------------
-     * Publish VA, then pending count, then send Fixed IPIs.
+     * Publish generation, VA, pending count, and atomic target mask.
+     *
+     * Order:
+     * 1. Increment generation
+     * 2. Store virtual_address
+     * 3. Store pending count
+     * 4. Memory write barrier
+     * 5. Store target_mask (announcement gateway)
+     * 6. Full memory barrier
      * --------------------------------------------------------
      */
+    atomic_fetch_add_u64(
+        &tlb_shootdown_generation,
+        1ULL
+    );
 
     tlb_shootdown_va =
         virtual_address;
@@ -332,6 +461,13 @@ void tlb_shootdown_page(
     atomic_store_u64(
         &tlb_shootdown_pending,
         target_count
+    );
+
+    atomic_wmb();
+
+    atomic_store_u64(
+        &tlb_target_mask,
+        target_mask
     );
 
     atomic_mb();
@@ -355,22 +491,21 @@ void tlb_shootdown_page(
             ) != 0)
         {
             serial_write_string(
-                "[TLB] Fixed IPI send FAILED\n"
+                "\n[TLB] FATAL: Fixed IPI send FAILED (APIC error) - halting\n"
             );
-
-            atomic_fetch_sub_u64(
-                &tlb_shootdown_pending,
-                1ULL
-            );
+            panic("TLB shootdown IPI send failure");
         }
     }
 
     /*
      * --------------------------------------------------------
      * Wait for every remote ACK.
+     *
+     * FAIL-STOP on timeout (F-01): The sender must NEVER proceed
+     * with page-table reclamation or physical memory reuse if a
+     * remote CPU has not acknowledged the shootdown.
      * --------------------------------------------------------
      */
-
     wait_spins = 0;
 
     while (atomic_load_u64(
@@ -380,14 +515,24 @@ void tlb_shootdown_page(
         spinlock_pause();
         ++wait_spins;
 
-        if (wait_spins == 2000000ULL)
+        if (wait_spins >= 100000000ULL)
         {
             serial_write_string(
-                "[TLB] shootdown ACK timeout\n"
+                "\n[TLB] FATAL: shootdown ACK timeout (remote CPU hung)\n"
             );
-            break;
+            panic("TLB shootdown ACK timeout");
         }
     }
+
+    atomic_mb();
+
+    /*
+     * Clear target mask before releasing busy lock.
+     */
+    atomic_store_u64(
+        &tlb_target_mask,
+        0ULL
+    );
 
     atomic_mb();
 

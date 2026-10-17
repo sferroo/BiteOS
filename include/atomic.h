@@ -284,6 +284,43 @@ static inline uint64_t atomic_compare_exchange_u64(
 
 /*
  * ========================================================
+ * 64-bit FETCH AND
+ * ========================================================
+ *
+ * Atomically:
+ *
+ *     old = value
+ *     value &= mask
+ *
+ * Returns old.
+ */
+
+static inline uint64_t atomic_fetch_and_u64(
+    atomic_u64_t *atomic,
+    uint64_t mask)
+{
+    uint64_t old = atomic_load_u64(atomic);
+
+    for (;;)
+    {
+        uint64_t prev = atomic_compare_exchange_u64(
+            atomic,
+            old,
+            old & mask
+        );
+
+        if (prev == old)
+        {
+            return old;
+        }
+
+        old = prev;
+    }
+}
+
+
+/*
+ * ========================================================
  * 32-bit LOAD
  * ========================================================
  */

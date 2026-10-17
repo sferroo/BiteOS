@@ -245,6 +245,61 @@ int atomic_self_test(void)
 
     /*
      * ====================================================
+     * 64-bit FETCH AND
+     *
+     * 0xF0F0F0F0 & 0x00FF00FF -> 0x00F000F0
+     * ====================================================
+     */
+
+    atomic_store_u64(
+        &value64,
+        0xF0F0F0F0ULL
+    );
+
+    old64 =
+        atomic_fetch_and_u64(
+            &value64,
+            0x00FF00FFULL
+        );
+
+    if (old64 != 0xF0F0F0F0ULL)
+    {
+        return atomic_test_fail(
+            "[ATOMIC] u64 fetch_and old FAILED\n"
+        );
+    }
+
+    if (atomic_load_u64(&value64) != 0x00F000F0ULL)
+    {
+        return atomic_test_fail(
+            "[ATOMIC] u64 fetch_and new FAILED\n"
+        );
+    }
+
+    /* Test single-bit clearing */
+    old64 =
+        atomic_fetch_and_u64(
+            &value64,
+            ~(1ULL << 4)
+        );
+
+    if ((old64 & (1ULL << 4)) == 0ULL)
+    {
+        return atomic_test_fail(
+            "[ATOMIC] u64 fetch_and bit4 was not set FAILED\n"
+        );
+    }
+
+    if ((atomic_load_u64(&value64) & (1ULL << 4)) != 0ULL)
+    {
+        return atomic_test_fail(
+            "[ATOMIC] u64 fetch_and bit4 not cleared FAILED\n"
+        );
+    }
+
+
+    /*
+     * ====================================================
      * 32-bit LOAD / STORE
      * ====================================================
      */
