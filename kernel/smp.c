@@ -777,6 +777,7 @@ int smp_init(void)
          */
 
 #if defined(BITEOS_FAULT_INJECT_AP_TIMEOUT) && (BITEOS_FAULT_INJECT_AP_TIMEOUT != 0)
+        (void)trampoline_vector;
         /*
          * Controlled fault injection test mode:
          * Suppress AP startup for AP candidates to deterministically trigger
