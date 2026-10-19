@@ -216,6 +216,54 @@ _start:
 
 
     ; ========================================================
+    ; VALIDATE BOOT HANDOFF AND REQUIRED CPU FEATURES
+    ; ========================================================
+    ; This entry path requires Multiboot2, PAE, 2 MiB pages,
+    ; long mode, and NX. Check them before touching EFER or
+    ; enabling paging so unsupported CPUs stop deterministically.
+
+    cmp dword [multiboot_magic], 0x36D76289
+    jne boot_unsupported
+
+    ; Check that the EFLAGS.ID bit can be changed before CPUID.
+    pushfd
+    pop eax
+    mov ecx, eax
+    xor eax, (1 << 21)
+    push eax
+    popfd
+    pushfd
+    pop eax
+    push ecx
+    popfd
+    xor eax, ecx
+    test eax, (1 << 21)
+    jz boot_unsupported
+
+    ; PAE is required for long mode; PSE is required by the
+    ; bootstrap's 2 MiB page mappings.
+    mov eax, 1
+    cpuid
+    test edx, (1 << 6)
+    jz boot_unsupported
+    test edx, (1 << 3)
+    jz boot_unsupported
+
+    ; Extended leaf 0x80000001 reports long-mode and NX support.
+    mov eax, 0x80000000
+    cpuid
+    cmp eax, 0x80000001
+    jb boot_unsupported
+
+    mov eax, 0x80000001
+    cpuid
+    test edx, (1 << 29)
+    jz boot_unsupported
+    test edx, (1 << 20)
+    jz boot_unsupported
+
+
+    ; ========================================================
     ; IDENTITY MAP FIRST 4 GiB
     ; ========================================================
 
@@ -446,6 +494,15 @@ _start:
     ; ========================================================
 
     jmp 0x08:long_mode_start
+
+
+; Unsupported CPU or invalid Multiboot2 handoff.
+; Interrupts remain disabled; early bootstrap has no initialized console.
+boot_unsupported:
+    cli
+.boot_unsupported_loop:
+    hlt
+    jmp .boot_unsupported_loop
 
 
 ; ============================================================

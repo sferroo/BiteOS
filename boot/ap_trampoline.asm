@@ -76,6 +76,35 @@ ap_protected_mode:
 
 
     ; ============================================================
+    ; VALIDATE AP CPU FEATURES BEFORE ENABLING LONG MODE
+    ; ============================================================
+    ; APs must support the same paging mode as the BSP. Fail
+    ; closed here instead of taking an exception on WRMSR or the
+    ; transition to long mode.
+
+    ; PAE and 2 MiB page support.
+    mov eax, 1
+    cpuid
+    test edx, (1 << 6)
+    jz .ap_unsupported_cpu
+    test edx, (1 << 3)
+    jz .ap_unsupported_cpu
+
+    ; Long mode and NX support.
+    mov eax, 0x80000000
+    cpuid
+    cmp eax, 0x80000001
+    jb .ap_unsupported_cpu
+
+    mov eax, 0x80000001
+    cpuid
+    test edx, (1 << 29)
+    jz .ap_unsupported_cpu
+    test edx, (1 << 20)
+    jz .ap_unsupported_cpu
+
+
+    ; ============================================================
     ; Load bootstrap PML4
     ; ============================================================
 
@@ -122,6 +151,13 @@ ap_protected_mode:
     ; 0x18 = 64-bit code descriptor.
 
     jmp 0x18:ap_long_mode
+
+
+.ap_unsupported_cpu:
+    cli
+.ap_unsupported_cpu_halt:
+    hlt
+    jmp .ap_unsupported_cpu_halt
 
 
 ; =================================================================

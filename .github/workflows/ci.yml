@@ -26,7 +26,8 @@ jobs:
             grub-pc-bin \
             grub-common \
             mtools \
-            qemu-system-x86
+            qemu-system-x86 \
+            python3
 
       - name: Build ISO
         run: make iso
@@ -37,12 +38,25 @@ jobs:
       - name: Run test suite (notest)
         run: make test-notest
 
+      - name: Run ELF parser unit tests
+        run: make test-elf-parser
+
+      - name: Run negative CPU bootstrap tests
+        run: make test-negative-cpu
+
+      - name: Run SMP matrix tests (1, 2, 8 CPUs)
+        run: make test-smp-matrix
+
+      - name: Run AP startup timeout fail-stop test
+        run: make test-ap-timeout
+
       - name: Upload serial logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: serial-logs
           path: |
-            serial.log
-            serial-notest.log
+            serial*.log
+            qemu-debug*.log
+            qemu-stderr*.log
           if-no-files-found: ignore

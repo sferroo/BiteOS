@@ -1,4 +1,5 @@
 #include "smp.h"
+#include "biteos_config.h"
 
 #include <stdint.h>
 
@@ -775,6 +776,16 @@ int smp_init(void)
          * ----------------------------------------------------
          */
 
+#if defined(BITEOS_FAULT_INJECT_AP_TIMEOUT) && (BITEOS_FAULT_INJECT_AP_TIMEOUT != 0)
+        /*
+         * Controlled fault injection test mode:
+         * Suppress AP startup for AP candidates to deterministically trigger
+         * the AP ONLINE timeout and verify that the BSP fail-stops cleanly.
+         */
+        serial_write_string(
+            "[SMP] FAULT INJECTED: suppressing AP startup\n"
+        );
+#else
         if (ap_start_cpu(
                 target_cpu->apic_id,
                 trampoline_vector
@@ -786,6 +797,7 @@ int smp_init(void)
 
             return -1;
         }
+#endif
 
         /*
          * ----------------------------------------------------
