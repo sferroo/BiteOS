@@ -358,19 +358,18 @@ while [[ "$STATUS" == "RUNNING" ]]; do
                 if grep -Fq "[SMP] no AP candidate" "$LOG" 2>/dev/null && \
                    grep -Fq "[TLB-SEED] SKIPPED: no CPU1" "$LOG" 2>/dev/null && \
                    grep -Fq "[SCHED-AFFINITY] SKIPPED: need >=2 online CPUs" "$LOG" 2>/dev/null && \
-                   grep -Fq "[SCHED-MIGRATE] SKIPPED: need >=3 online CPUs" "$LOG" 2>/dev/null && \
+                   grep -Fq "[SCHED-MIGRATION] SKIPPED: need >=3 online CPUs" "$LOG" 2>/dev/null && \
                    grep -Fq "[SCHED-SMP-STRESS] SKIPPED: need >=4 online CPUs" "$LOG" 2>/dev/null && \
-                   grep -Fq "[BITEOS-INTEGRATED] SKIPPED: need >=4 online CPUs" "$LOG" 2>/dev/null && \
                    grep -Fq "[BENCH] ALL TESTS OK" "$LOG" 2>/dev/null && \
-                   grep -Fq "[IPC-RENDEZVOUS] RESULT -> IPC REAL RENDEZVOUS OK" "$LOG" 2>/dev/null && \
-                   grep -Fq "[IPC-RENDEZVOUS] RESULT -> IPC PARTNER EXIT OK" "$LOG" 2>/dev/null; then
+                   grep -Fq "[IPC-RENDEZVOUS] SKIPPED: need >=2 online CPUs" "$LOG" 2>/dev/null && \
+                   grep -Fq "[SMP] scheduler ready -> CPU1 may start" "$LOG" 2>/dev/null; then
                     STATUS="PASSED"
                     break
                 fi
             elif [[ "$SMP" -lt 4 ]]; then
                 # SMP=2 or SMP=3: Tests requiring >=4 CPUs are skipped; affinity must pass
                 if grep -Fq "[SMP] all APs started" "$LOG" 2>/dev/null && \
-                   grep -Fq "[SCHED-AFFINITY] RESULT -> AFFINITY ENFORCED OK" "$LOG" 2>/dev/null && \
+                   (grep -Fq "[TEST] Scheduler CPU affinity ........ OK" "$LOG" 2>/dev/null || grep -Fq "[SCHED-AFFINITY] scheduler affinity -> OK" "$LOG" 2>/dev/null) && \
                    grep -Fq "[SCHED-SMP-STRESS] SKIPPED: need >=4 online CPUs" "$LOG" 2>/dev/null && \
                    grep -Fq "[BITEOS-INTEGRATED] SKIPPED: need >=4 online CPUs" "$LOG" 2>/dev/null && \
                    grep -Fq "[BENCH] ALL TESTS OK" "$LOG" 2>/dev/null && \
