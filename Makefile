@@ -150,14 +150,19 @@ run-notest:
 
 
 # Automated headless test suite runs (CI / batch testing)
-test: MicroKernel.iso
+test:
+	@$(MAKE) biteos-config BITEOS_SELFTEST=1
+	@$(MAKE) MicroKernel.iso BITEOS_SELFTEST=1
 	@bash $(TEST_RUNNER) --iso MicroKernel.iso --smp $(SMP) --timeout $(QEMU_TIMEOUT) --log serial.log --mode selftest
 
 
 test-notest:
-	$(MAKE) biteos-config BITEOS_SELFTEST=0
-	$(MAKE) MicroKernel.iso BITEOS_SELFTEST=0
-	@bash $(TEST_RUNNER) --iso MicroKernel.iso --smp $(SMP) --timeout $(QEMU_TIMEOUT) --log serial-notest.log --mode notest
+	@$(MAKE) biteos-config BITEOS_SELFTEST=0
+	@$(MAKE) MicroKernel.iso BITEOS_SELFTEST=0
+	@bash -c '\
+		trap "$(MAKE) biteos-config BITEOS_SELFTEST=1 && $(MAKE) MicroKernel.iso BITEOS_SELFTEST=1" EXIT INT TERM; \
+		bash $(TEST_RUNNER) --iso MicroKernel.iso --smp $(SMP) --timeout $(QEMU_TIMEOUT) --log serial-notest.log --mode notest \
+	'
 
 
 # Direct ELF64 symbol resolution and fallback parser validation
@@ -166,7 +171,9 @@ test-elf-parser:
 
 
 # Negative bootstrap CPU validation (verifies deterministic halt on unsupported CPU features)
-test-negative-cpu: MicroKernel.iso
+test-negative-cpu:
+	@$(MAKE) biteos-config BITEOS_SELFTEST=1
+	@$(MAKE) MicroKernel.iso BITEOS_SELFTEST=1
 	@echo "============================================================"
 	@echo "[TEST] Running Negative CPU Bootstrap Tests (no-LM, no-NX, no-PAE)"
 	@echo "============================================================"
@@ -182,7 +189,9 @@ test-negative-cpu: MicroKernel.iso
 
 
 # SMP Matrix test suite (verifies 1, 2, and 8 CPUs with adaptive milestone checking)
-test-smp-matrix: MicroKernel.iso
+test-smp-matrix:
+	@$(MAKE) biteos-config BITEOS_SELFTEST=1
+	@$(MAKE) MicroKernel.iso BITEOS_SELFTEST=1
 	@echo "============================================================"
 	@echo "[TEST] Running SMP Matrix Tests: 1, 2, 8 CPUs"
 	@echo "============================================================"
