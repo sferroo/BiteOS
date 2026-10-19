@@ -188,5 +188,85 @@ class TestElfParser(unittest.TestCase):
         self.assertEqual(addr, self.expected_addr)
 
 
+class TestEvaluateCpuHalt(unittest.TestCase):
+    """Unit tests for evaluate_cpu_halt() register and halt state evaluator."""
+
+    def test_evaluate_cpu_halt_success_with_hlt_flag(self):
+        """Test success when HLT=1 is present in registers with EIP in range and IF=0."""
+        reg_text = (
+            "EAX=00000000 EBX=00000000 ECX=00000000 EDX=00000000\n"
+            "ESI=00000000 EDI=00000000 EBP=00000000 ESP=00105000\n"
+            "EIP=00101194 EFL=00000002 [-------] CPL=0 II=0 A20=1 SMM=0 HLT=1\n"
+        )
+        ok, is_halted, in_range, if_disabled, eip, err = qmp_check.evaluate_cpu_halt(
+            reg_text, cpu_dict={}, symbol_addr=0x101192
+        )
+        self.assertTrue(ok)
+        self.assertTrue(is_halted)
+        self.assertTrue(in_range)
+        self.assertTrue(if_disabled)
+        self.assertEqual(eip, 0x101194)
+        self.assertIsNone(err)
+
+    def test_evaluate_cpu_halt_not_halted(self):
+        """Test failure when CPU is executing (HLT=0 and cpu_dict halted=False)."""
+        reg_text = (
+            "EIP=00101194 EFL=00000002 [-------] CPL=0 II=0 A20=1 SMM=0 HLT=0\n"
+        )
+        ok, is_halted, in_range, if_disabled, eip, err = qmp_check.evaluate_cpu_halt(
+            reg_text, cpu_dict={"halted": False}, symbol_addr=0x101192
+        )
+        self.assertFalse(ok)
+        self.assertFalse(is_halted)
+        self.assertIn("CPU 0 is not halted", err)
+
+    def test_evaluate_cpu_halt_qmp_dict_fallback(self):
+        """Test success when HLT flag is absent from text but QMP dict reports halted=True."""
+        reg_text = (
+            "EIP=00101194 EFL=00000002 [-------]\n"
+        )
+        ok, is_halted, in_range, if_disabled, eip, err = qmp_check.evaluate_cpu_halt(
+            reg_text, cpu_dict={"halted": True}, symbol_addr=0x101192
+        )
+        self.assertTrue(ok)
+        self.assertTrue(is_halted)
+        self.assertIsNone(err)
+
+    def test_evaluate_cpu_halt_out_of_range(self):
+        """Test failure when EIP is outside the symbol bounds."""
+        reg_text = (
+            "EIP=00102000 EFL=00000002 [-------] HLT=1\n"
+        )
+        ok, is_halted, in_range, if_disabled, eip, err = qmp_check.evaluate_cpu_halt(
+            reg_text, cpu_dict={}, symbol_addr=0x101192
+        )
+        self.assertFalse(ok)
+        self.assertTrue(is_halted)
+        self.assertFalse(in_range)
+        self.assertIn("unexpected EIP", err)
+
+    def test_evaluate_cpu_halt_interrupts_enabled(self):
+        """Test failure when IF flag (bit 9) is 1 in EFLAGS."""
+        reg_text = (
+            "EIP=00101194 EFL=00000202 [---I---] HLT=1\n"
+        )
+        ok, is_halted, in_range, if_disabled, eip, err = qmp_check.evaluate_cpu_halt(
+            reg_text, cpu_dict={}, symbol_addr=0x101192
+        )
+        self.assertFalse(ok)
+        self.assertTrue(is_halted)
+        self.assertFalse(if_disabled)
+        self.assertIn("Interrupts are enabled", err)
+
+    def test_evaluate_cpu_halt_parse_error(self):
+        """Test failure when register output cannot be parsed."""
+        reg_text = "corrupted text with no instruction pointer"
+        ok, is_halted, in_range, if_disabled, eip, err = qmp_check.evaluate_cpu_halt(
+            reg_text, cpu_dict={}, symbol_addr=0x101192
+        )
+        self.assertFalse(ok)
+        self.assertIn("Failed to parse EIP/RIP", err)
+
+
 if __name__ == "__main__":
     unittest.main()

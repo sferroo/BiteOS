@@ -214,6 +214,68 @@ def send_qmp_cmd(sock, cmd_obj):
             continue
 
 
+def evaluate_cpu_halt(reg_text, cpu_dict=None, symbol_addr=0):
+    """
+    Evaluate whether CPU is deterministically halted at expected symbol.
+    Returns (ok, is_halted, in_range, if_disabled, eip, error_message).
+    """
+    eip_match = re.search(r'\bEIP=([0-9a-fA-F]+)\b', reg_text)
+    rip_match = re.search(r'\bRIP=([0-9a-fA-F]+)\b', reg_text)
+
+    eip = None
+    if eip_match:
+        eip = int(eip_match.group(1), 16)
+    elif rip_match:
+        eip = int(rip_match.group(1), 16)
+
+    if eip is None:
+        return (False, False, False, False, None, "Failed to parse EIP/RIP from registers")
+
+    # In modern QEMU (>= 2.12), query-cpus-fast does not report "halted" on x86.
+    # The register dump ("info registers") reports the vCPU halt flag as "HLT=1" or "HLT=0"
+    # (e.g. "CPL=0 II=0 A20=1 SMM=0 HLT=1"). We check both query-cpus-fast and HLT=1.
+    qmp_halted = False
+    if cpu_dict and isinstance(cpu_dict, dict):
+        qmp_halted = bool(cpu_dict.get("halted", False))
+
+    hlt_match = re.search(r'\bHLT=([0-9]+)\b', reg_text)
+    reg_halted = (hlt_match.group(1) == "1") if hlt_match else False
+    is_halted = qmp_halted or reg_halted
+
+    # Check that interrupts are disabled (IF=0, bit 9 of EFLAGS).
+    # boot_unsupported begins with `cli`.
+    if_disabled = True
+    efl_match = re.search(r'\b[ER]?FL=([0-9a-fA-F]+)\b', reg_text)
+    efl = 0
+    if efl_match:
+        efl = int(efl_match.group(1), 16)
+        if_disabled = ((efl & 0x200) == 0)
+
+    # Check bounds: boot_unsupported in kernel_entry.asm is a 4-byte block:
+    #   boot_unsupported:
+    #       cli                         (1 byte: 0xFA)
+    #   .boot_unsupported_loop:
+    #       hlt                         (1 byte: 0xF4)
+    #       jmp .boot_unsupported_loop  (2 bytes: 0xEB 0xFD)
+    # Valid instruction window: [symbol_addr, symbol_addr + 8]
+    in_range = (symbol_addr <= eip <= symbol_addr + 8)
+
+    if not is_halted:
+        hlt_val = hlt_match.group(1) if hlt_match else 'None'
+        err = f"CPU 0 is not halted (halted={is_halted}, HLT={hlt_val}, EIP=0x{eip:08x}, expected=0x{symbol_addr:08x})"
+        return (False, is_halted, in_range, if_disabled, eip, err)
+
+    if not in_range:
+        err = f"CPU 0 halted at unexpected EIP=0x{eip:08x} (expected range [0x{symbol_addr:08x}..0x{symbol_addr+8:08x}])"
+        return (False, is_halted, in_range, if_disabled, eip, err)
+
+    if not if_disabled:
+        err = f"Interrupts are enabled (IF=1, EFLAGS=0x{efl:08x}), expected IF=0 following cli"
+        return (False, is_halted, in_range, if_disabled, eip, err)
+
+    return (True, is_halted, in_range, if_disabled, eip, None)
+
+
 def main():
     parser = argparse.ArgumentParser(description="BiteOS QMP Boot Halt Validator")
     parser.add_argument("--qmp", help="QMP socket path (or tcp:host:port)")
@@ -284,82 +346,40 @@ def main():
             print(f"[QMP-CHECK] ERROR: qmp_capabilities negotiation failed: {cap_resp}", file=sys.stderr)
             return 1
 
-        # Give the VM a brief moment to reach the halt loop if still in transit
-        time.sleep(0.3)
+        deadline = time.time() + max(float(args.timeout), 5.0)
+        last_failure = "Timed out waiting for deterministic CPU halt"
 
-        # 3. Check CPU halted state via query-cpus-fast
-        cpus_resp = send_qmp_cmd(s, {"execute": "query-cpus-fast"})
-        cpu_list = cpus_resp.get("return", [])
-        if not cpu_list:
-            print(f"[QMP-CHECK] ERROR: query-cpus-fast returned empty list: {cpus_resp}", file=sys.stderr)
-            return 1
+        while time.time() < deadline:
+            # 3. Check CPU state via query-cpus-fast
+            cpus_resp = send_qmp_cmd(s, {"execute": "query-cpus-fast"})
+            cpu_list = cpus_resp.get("return", [])
+            cpu0 = cpu_list[0] if cpu_list and isinstance(cpu_list[0], dict) else {}
 
-        cpu0 = cpu_list[0]
-        is_halted = cpu0.get("halted", False)
+            # 4. Read register state via human-monitor-command "info registers"
+            reg_resp = send_qmp_cmd(s, {
+                "execute": "human-monitor-command",
+                "arguments": {"command-line": "info registers"}
+            })
+            reg_text = reg_resp.get("return", "")
 
-        # 4. Read register state via human-monitor-command "info registers"
-        reg_resp = send_qmp_cmd(s, {
-            "execute": "human-monitor-command",
-            "arguments": {"command-line": "info registers"}
-        })
-        reg_text = reg_resp.get("return", "")
+            ok, is_halted, in_range, if_disabled, eip, err = evaluate_cpu_halt(
+                reg_text, cpu_dict=cpu0, symbol_addr=symbol_addr
+            )
 
-        eip_match = re.search(r'\bEIP=([0-9a-fA-F]+)\b', reg_text)
-        rip_match = re.search(r'\bRIP=([0-9a-fA-F]+)\b', reg_text)
-
-        eip = None
-        if eip_match:
-            eip = int(eip_match.group(1), 16)
-        elif rip_match:
-            eip = int(rip_match.group(1), 16)
-
-        if eip is None:
-            print(f"[QMP-CHECK] ERROR: Failed to parse EIP/RIP from registers:\n{reg_text}", file=sys.stderr)
-            return 1
-
-        # Check that interrupts are disabled (IF=0, bit 9 of EFLAGS).
-        # boot_unsupported begins with `cli`.
-        efl_match = re.search(r'\b[ER]?FL=([0-9a-fA-F]+)\b', reg_text)
-        if efl_match:
-            efl = int(efl_match.group(1), 16)
-            if (efl & 0x200) != 0:
+            if ok:
                 print(
-                    f"[QMP-CHECK] FAIL: Interrupts are enabled (IF=1, EFLAGS=0x{efl:08x}), "
-                    f"expected IF=0 following cli in {args.symbol}",
-                    file=sys.stderr
+                    f"[QMP-CHECK] PASS: CPU 0 halted deterministically at EIP=0x{eip:08x} "
+                    f"in {args.symbol} (0x{symbol_addr:08x}, IF=0)"
                 )
-                return 1
+                return 0
 
-        # Check bounds: boot_unsupported in kernel_entry.asm is a 4-byte block:
-        #   boot_unsupported:
-        #       cli                         (1 byte: 0xFA)
-        #   .boot_unsupported_loop:
-        #       hlt                         (1 byte: 0xF4)
-        #       jmp .boot_unsupported_loop  (2 bytes: 0xEB 0xFD)
-        # Valid instruction window: [symbol_addr, symbol_addr + 8]
-        in_range = (symbol_addr <= eip <= symbol_addr + 8)
+            if err:
+                last_failure = err
 
-        if not is_halted:
-            print(
-                f"[QMP-CHECK] FAIL: CPU 0 is not halted "
-                f"(halted={is_halted}, EIP=0x{eip:08x}, expected=0x{symbol_addr:08x})",
-                file=sys.stderr
-            )
-            return 1
+            time.sleep(0.2)
 
-        if not in_range:
-            print(
-                f"[QMP-CHECK] FAIL: CPU 0 halted at unexpected EIP=0x{eip:08x} "
-                f"(expected range [0x{symbol_addr:08x}..0x{symbol_addr+8:08x}])",
-                file=sys.stderr
-            )
-            return 1
-
-        print(
-            f"[QMP-CHECK] PASS: CPU 0 halted deterministically at EIP=0x{eip:08x} "
-            f"in {args.symbol} (0x{symbol_addr:08x}, IF=0)"
-        )
-        return 0
+        print(f"[QMP-CHECK] FAIL: {last_failure}", file=sys.stderr)
+        return 1
 
     finally:
         try:
